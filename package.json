@@ -19,6 +19,8 @@
     "privacy:requests:prod": "node dist/scripts/list-account-deletion-requests.js",
     "billing": "tsx src/scripts/subscription-billing.ts",
     "billing:prod": "node dist/scripts/subscription-billing.js",
+    "trials:extend": "tsx src/scripts/extend-trials.ts",
+    "trials:extend:prod": "node dist/scripts/extend-trials.js",
     "construction:migration:recover": "node scripts/recover-construction-migration.mjs",
     "whatsapp:check": "node scripts/check-whatsapp.mjs",
     "telegram:buttons": "node scripts/configure-telegram-webhook.mjs"
