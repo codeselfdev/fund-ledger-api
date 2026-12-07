@@ -28,8 +28,17 @@ export async function reserveSms(scopes: string[], day = smsDay(), limit = SMS_D
     return true;
   } catch (error) {
     if (error instanceof SmsLimitReached) return false;
+    // A database check that is stricter than this scope's limit must not fail a login: treat it as the limit.
+    if (isCheckViolation(error)) {
+      console.error("[sms] sms_daily_usage check rejected a reservation; apply migration 20261207180000_sms_usage_scope_limits");
+      return false;
+    }
     throw error;
   }
+}
+
+function isCheckViolation(error: unknown) {
+  return typeof error === "object" && error !== null && (error as { meta?: { code?: unknown } }).meta?.code === "23514";
 }
 
 type OtpUser = { id: string; tenantId: string; email: string | null };

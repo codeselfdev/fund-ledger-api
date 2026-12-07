@@ -109,3 +109,21 @@ test('SMS codes are looked up only under their exact sms: key', async () => {
   assert.equal(lookups[0], 'sms:+8801711000001');
   assert.ok(Array.isArray(lookups[1].in)); assert.ok(lookups[1].in.every(value => !value.startsWith('sms:')));
 });
+
+test('a database check that rejects the platform cap row falls back to email instead of failing the login', async () => {
+  const reserve = prisma.$queryRaw;
+  prisma.$queryRaw = async (strings, scope, day, limit) => {
+    if (scope === 'provider:bulksmsbd') throw Object.assign(new Error('violates check constraint "sms_daily_usage_count_check"'), { code: 'P2010', meta: { code: '23514' } });
+    return reserve(strings, scope, day, limit);
+  };
+  const response = await request();
+  assert.equal(response.delivery, 'email'); assert.equal(posts.length, 0); assert.equal(emails.length, 1);
+  await assert.rejects(request({ users: [], signup: true }), error => error.statusCode === 503);
+});
+
+test('the scope-limits migration replaces the 0-2 check with a non-negative one', async () => {
+  const { readFileSync } = await import('node:fs');
+  const sql = readFileSync(new URL('../prisma/migrations/20261207180000_sms_usage_scope_limits/migration.sql', import.meta.url), 'utf8');
+  assert.match(sql, /DROP CONSTRAINT IF EXISTS "sms_daily_usage_count_check"/);
+  assert.match(sql, /CHECK \("count" >= 0\)/);
+});
