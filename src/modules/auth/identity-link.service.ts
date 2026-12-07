@@ -5,7 +5,7 @@ import { identityGroup } from "../../core/security/linked-identity.js";
 import { writeAudit } from "../../core/audit/audit.service.js";
 import { createOtp, issueOtp, resolveFirebaseIdentity, verifyOtp } from "./auth.service.js";
 import { BULKSMSBD_DAILY_SCOPE, bulkSmsBdConfig, isBangladeshiMobile, sendBulkSmsBdOtp } from "./bulksmsbd.js";
-import { reserveSms, smsDay } from "./otp-delivery.service.js";
+import { SMS_DAILY_LIMIT, releaseSms, reserveSmsScopes, smsDay } from "./otp-delivery.service.js";
 
 /**
  * Linking another login of the same human (for example a mobile login and a Google login).
@@ -59,14 +59,15 @@ export async function requestIdentityLink(accountId: string, input: { mobile?: s
   const config = bulkSmsBdConfig();
   if (!config) throw serviceUnavailable("SMS codes are not set up yet. Link this login with its email instead.");
   const day = smsDay();
-  if (!await reserveSms([`link:${group.rootId}`], day)) {
+  const scopes = [`link:${group.rootId}`, BULKSMSBD_DAILY_SCOPE];
+  if (!await reserveSmsScopes([{ scope: scopes[0], limit: SMS_DAILY_LIMIT }, { scope: BULKSMSBD_DAILY_SCOPE, limit: config.dailyLimit }], day)) {
     throw new ApiError(429, "SMS_DAILY_LIMIT", "You have used today's 2 linking SMS. Link with email or Google, or try again tomorrow.");
   }
-  if (!await reserveSms([BULKSMSBD_DAILY_SCOPE], day, config.dailyLimit)) throw serviceUnavailable("SMS is unavailable right now. Link with email or Google instead.");
   const code = await createOtp(linkCodeContact(contact));
   const result = await sendBulkSmsBdOtp(config, contact.value, code);
   if (!result.ok) {
     console.error(`[sms] BulkSMSBD did not accept a link code (${result.reason})`);
+    if (result.refused) await releaseSms(scopes, day);
     throw serviceUnavailable("Could not send the SMS. Try again, or link with email or Google.");
   }
   return { sent: true, delivery: "sms" as const, destination: masked(contact) };

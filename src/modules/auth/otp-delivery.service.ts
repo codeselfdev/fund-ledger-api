@@ -12,12 +12,21 @@ export function smsDay(now = new Date()) {
 
 class SmsLimitReached extends Error {}
 
+export type SmsScope = { scope: string; limit: number };
+
 /** Atomic reservations survive restarts and serialize concurrent sends across API instances. */
 export async function reserveSms(scopes: string[], day = smsDay(), limit = SMS_DAILY_LIMIT) {
+  return reserveSmsScopes(scopes.map(scope => ({ scope, limit })), day);
+}
+
+/** Reserves one slot in every scope, each with its own limit. If any scope is full, none is used. */
+export async function reserveSmsScopes(items: SmsScope[], day = smsDay()) {
+  const limits = new Map(items.map(item => [item.scope, item.limit]));
   try {
     await prisma.$transaction(async tx => {
       // Consistent lock order also prevents deadlocks for shared/linked identities.
-      for (const scope of [...new Set(scopes)].sort()) {
+      for (const scope of [...limits.keys()].sort()) {
+        const limit = limits.get(scope)!;
         const rows = await tx.$queryRaw<{ count: number }[]>`
           INSERT INTO sms_daily_usage (scope, day, count) VALUES (${scope}, ${day}::date, 1)
           ON CONFLICT (scope, day) DO UPDATE SET count = sms_daily_usage.count + 1
@@ -34,6 +43,17 @@ export async function reserveSms(scopes: string[], day = smsDay(), limit = SMS_D
       return false;
     }
     throw error;
+  }
+}
+
+/** Gives slots back after the provider refused an SMS outright, so a send that never happened costs nothing. */
+export async function releaseSms(scopes: string[], day = smsDay()) {
+  for (const scope of new Set(scopes)) {
+    try {
+      await prisma.$executeRaw`UPDATE sms_daily_usage SET count = count - 1 WHERE scope = ${scope} AND day = ${day}::date AND count > 0`;
+    } catch (error) {
+      console.error("[sms] could not release an SMS slot", error);
+    }
   }
 }
 
@@ -83,18 +103,22 @@ export async function requestLoginOtp(input: {
   if (used.some(row => row.count >= SMS_DAILY_LIMIT)) return sendEmail(true);
 
   if (bulkSms) {
-    if (!await reserveSms(scopes, day)) return sendEmail(true);
-    // A platform-wide daily cap protects the SMS balance from scripted requests.
-    if (!await reserveSms([BULKSMSBD_DAILY_SCOPE], day, bulkSms.dailyLimit)) {
-      console.error("[sms] BulkSMSBD daily cap reached; using email fallback");
-      return sendEmail(false);
+    // The person's allowance and the platform-wide cap (protects the SMS balance) are reserved together,
+    // so hitting the cap never uses up the person's own allowance.
+    const reserved = [...scopes, BULKSMSBD_DAILY_SCOPE];
+    if (!await reserveSmsScopes([...scopes.map(scope => ({ scope, limit: SMS_DAILY_LIMIT })), { scope: BULKSMSBD_DAILY_SCOPE, limit: bulkSms.dailyLimit }], day)) {
+      const cap = await prisma.smsDailyUsage.findMany({ where: { scope: { in: [BULKSMSBD_DAILY_SCOPE] }, day: new Date(`${day}T00:00:00Z`) } });
+      const capReached = cap.some(row => row.count >= bulkSms.dailyLimit);
+      if (capReached) console.error("[sms] BulkSMSBD daily cap reached; using email fallback");
+      return sendEmail(!capReached);
     }
     // SMS codes live under their own key: they prove the phone, unlike codes sent to an account email.
     const code = await createOtp(smsOtpContact(mobile));
     const result = await sendBulkSmsBdOtp(bulkSms, mobile, code);
-    // Keep reservations on failure: the provider may already have accepted the SMS.
     if (!result.ok) {
       console.error(`[sms] BulkSMSBD did not accept the OTP (${result.reason})`);
+      // A refused SMS was never sent, so it costs nothing. A timeout keeps the slot: it may have been delivered.
+      if (result.refused) await releaseSms(reserved, day);
       return sendEmail(false);
     }
     return { sent: true, emailed: false, delivery: "sms" as const, sms_limit_reached: false };

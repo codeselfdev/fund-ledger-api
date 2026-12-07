@@ -33,7 +33,8 @@ export function otpSmsText(code: string) {
 }
 
 type BulkSmsBdReply = { response_code?: unknown; error_message?: unknown };
-export type BulkSmsBdResult = { ok: true } | { ok: false; reason: string };
+/** `refused`: BulkSMSBD answered that it did not accept the SMS, so nothing was sent. Timeouts and garbled replies are not refusals. */
+export type BulkSmsBdResult = { ok: true } | { ok: false; refused: boolean; reason: string };
 
 export async function sendBulkSmsBdOtp(config: BulkSmsBdConfig, mobile: string, code: string): Promise<BulkSmsBdResult> {
   const body = new URLSearchParams({
@@ -47,12 +48,13 @@ export async function sendBulkSmsBdOtp(config: BulkSmsBdConfig, mobile: string, 
       body, signal: AbortSignal.timeout(15_000),
     });
   } catch (error) {
-    return { ok: false, reason: error instanceof Error && error.name === "TimeoutError" ? "timeout" : "network" };
+    return { ok: false, refused: false, reason: error instanceof Error && error.name === "TimeoutError" ? "timeout" : "network" };
   }
   let payload: BulkSmsBdReply | null = null;
   try { payload = await response.json() as BulkSmsBdReply; } catch { /* Non-JSON reply is a rejection. */ }
   const responseCode = Number(payload?.response_code);
   if (response.ok && responseCode === BULKSMSBD_SUBMITTED) return { ok: true };
   const message = typeof payload?.error_message === "string" ? payload.error_message.slice(0, 120) : "";
-  return { ok: false, reason: `http ${response.status}, code ${Number.isFinite(responseCode) ? responseCode : "none"}${message ? `: ${message}` : ""}` };
+  return { ok: false, refused: response.ok && Number.isFinite(responseCode),
+    reason: `http ${response.status}, code ${Number.isFinite(responseCode) ? responseCode : "none"}${message ? `: ${message}` : ""}` };
 }
