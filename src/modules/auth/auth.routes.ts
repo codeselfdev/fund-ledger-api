@@ -9,6 +9,7 @@ import { getActiveUserForLogin } from "./auth.service.js";
 import { Router } from "express";
 import rateLimit from "express-rate-limit";
 import { requestEmailOtp, requestLoginOtp } from "./otp-delivery.service.js";
+import { assertOtpRequestAllowed, otpGuardContact, verifyOtpAttempt } from "./otp-attempts.service.js";
 import { z } from "zod";
 import { asyncHandler } from "../../core/http/async-handler.js";
 import { badRequest, forbidden, unauthorized } from "../../core/http/api-error.js";
@@ -133,6 +134,8 @@ router.post("/signup/check-mobile", rateLimit({ windowMs: 60_000, limit: 15 }), 
 
 router.post("/otp/request", rateLimit({ windowMs: 60_000, limit: 10, standardHeaders: true, legacyHeaders: false }), validateBody(otpRequestSchema), asyncHandler(async (req, res) => {
   const body = req.body as z.infer<typeof otpRequestSchema>;
+  // A contact that has used up its wrong codes gets no new code (and costs no SMS).
+  await assertOtpRequestAllowed(otpGuardContact(body));
   if (body.email) return ok(res, await requestEmailOtp(body.email));
   const mobile = body.mobile!;
   if (body.signup) await assertSignupMobileAvailable(mobile);
@@ -191,28 +194,32 @@ router.post("/login", rateLimit({ windowMs: 15 * 60_000, limit: 30, standardHead
     }
   } else if (body.email) {
     const email = body.email.trim().toLowerCase();
-    if (!await verifyOtp(`email:${email}`, body.otp)) throw unauthorized("Invalid or expired OTP");
+    await verifyOtpAttempt(otpGuardContact({ email }), () => verifyOtp(`email:${email}`, body.otp));
     verifiedEmail = email;
     const allUsers = await findActiveUsersByEmail(email);
     if (!allUsers.length) return ok(res, verifiedSignup({ provider: "email", email }));
     users = body.tenant_slug ? await findActiveUsersByEmail(email, body.tenant_slug) : allUsers;
-  } else if (body.mobile && await verifyOtp(smsOtpContact(body.mobile), body.otp)) {
-    // A code delivered by SMS proves the phone, exactly like a verified Firebase phone token.
-    const mobile = `+${body.mobile.replace(/\D/g, "")}`;
-    const allUsers = await findActiveUsersByMobile(mobile);
-    if (!allUsers.length) return ok(res, verifiedSignup({ provider: "mobile", mobile }));
-    users = body.tenant_slug ? await findActiveUsersByMobile(mobile, body.tenant_slug) : allUsers;
   } else {
-    const mobile = body.mobile?.trim() ?? "";
-    const validOtp = await verifyOtp(mobile, body.otp);
-    if (!validOtp) throw unauthorized("Invalid or expired OTP");
-    // Also refuse OTPs issued before the contact became shared, even when the
-    // caller specifies a tenant slug. Verified Firebase phone login uses SMS.
-    const mobileUsers = await findActiveUsersByMobile(mobile);
-    if (isEmailOtpAmbiguous(mobileUsers)) {
-      throw badRequest("This mobile is shared by multiple accounts. Continue with Google or use SMS verification.");
+    const typed = body.mobile?.trim() ?? "";
+    // One entered code is one attempt, whether it was sent by SMS or as an email fallback.
+    let smsCode = false;
+    await verifyOtpAttempt(otpGuardContact({ mobile: typed }), async () =>
+      (smsCode = await verifyOtp(smsOtpContact(typed), body.otp)) || await verifyOtp(typed, body.otp));
+    if (smsCode) {
+      // A code delivered by SMS proves the phone, exactly like a verified Firebase phone token.
+      const mobile = `+${typed.replace(/\D/g, "")}`;
+      const allUsers = await findActiveUsersByMobile(mobile);
+      if (!allUsers.length) return ok(res, verifiedSignup({ provider: "mobile", mobile }));
+      users = body.tenant_slug ? await findActiveUsersByMobile(mobile, body.tenant_slug) : allUsers;
+    } else {
+      // Also refuse OTPs issued before the contact became shared, even when the
+      // caller specifies a tenant slug. Verified Firebase phone login uses SMS.
+      const mobileUsers = await findActiveUsersByMobile(typed);
+      if (isEmailOtpAmbiguous(mobileUsers)) {
+        throw badRequest("This mobile is shared by multiple accounts. Continue with Google or use SMS verification.");
+      }
+      users = body.tenant_slug ? await findActiveUsersByMobile(typed, body.tenant_slug) : mobileUsers;
     }
-    users = body.tenant_slug ? await findActiveUsersByMobile(mobile, body.tenant_slug) : mobileUsers;
   }
 
   if (users.length === 0) throw unauthorized("Invalid login");

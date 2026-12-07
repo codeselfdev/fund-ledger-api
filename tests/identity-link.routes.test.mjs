@@ -1,3 +1,4 @@
+import { installOtpGuardFixture } from './helpers/otp-guard-fixture.mjs';
 import { fixtureTransactionClient, installNormalizedFixtures } from './helpers/normalized-fixtures.mjs';
 import assert from 'node:assert/strict';
 import { before, after, beforeEach, test } from 'node:test';
@@ -60,6 +61,7 @@ before(async () => {
   };
   prisma.$transaction = async fn => fn(fixtureTransactionClient(prisma));
   prisma.$queryRaw = async strings => strings.join('').includes('sms_daily_usage') ? [{ count: 1 }] : [];
+  installOtpGuardFixture(prisma);
   prisma.tenant.findUnique = async ({ where }) => copy(tenants.find(row => matches(row, where)) ?? null);
   prisma.projectMembership.findMany = async ({ where }) => memberships.filter(row => matches(row, where)).map(row => {
     const project = projects.find(p => p.id === row.projectId);

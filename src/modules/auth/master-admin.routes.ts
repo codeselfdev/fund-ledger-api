@@ -15,6 +15,7 @@ import { billingRequests, billingRequestCounts } from '../internal/billing-reque
 import { listInvoices, reviewInvoicePayment } from '../subscription/billing.service.js';
 import { sendBillingReceipt } from '../subscription/billing-proof.service.js';
 import { broadcastDraftSchema, broadcastSendSchema, createPlatformBroadcasts } from '../internal/platform-broadcasts.service.js';
+import { listOtpLocks, unlockOtpContact } from './otp-attempts.service.js';
 
 const router = Router();
 router.use((_req, res, next) => { res.set({ 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, nofollow', 'Referrer-Policy': 'no-referrer' }); next(); });
@@ -62,6 +63,17 @@ router.post('/notifications/preview', asyncHandler(async (req, res) => ok(res, a
 router.post('/notifications', rateLimit({ windowMs: 60_000, limit: 5 }), asyncHandler(async (req, res) => ok(res, await res.locals.broadcasts.send(internalActor(req), broadcastSendSchema.parse(req.body)))));
 router.get('/notifications', asyncHandler(async (req, res) => ok(res, await res.locals.broadcasts.history(page.parse(req.query).offset))));
 router.post('/notifications/:id/retry', asyncHandler(async (req, res) => ok(res, await res.locals.broadcasts.retry(internalActor(req), String(req.params.id)))));
+// Logins locked by wrong one-time codes. Support unlocks one after confirming who is asking.
+router.get('/login-locks', asyncHandler(async (req, res) => {
+  const q = z.object({ search: z.string().trim().max(254).optional(), offset: z.coerce.number().int().min(0).max(100000).default(0) }).parse(req.query);
+  return ok(res, await listOtpLocks(q));
+}));
+router.post('/login-locks/unlock', rateLimit({ windowMs: 60_000, limit: 30 }), asyncHandler(async (req, res) => {
+  const body = z.object({ contact: z.string().trim().regex(/^(mobile:\+[1-9]\d{6,14}|email:[^\s@]+@[^\s@]+)$/).max(260) }).strict().parse(req.body);
+  const result = await unlockOtpContact(body.contact);
+  await prisma.internalAudit.create({ data: { actor: internalActor(req), action: 'master_admin.otp_unlock', metadata: { contact: body.contact, unlocked: result.unlocked } } });
+  return ok(res, result);
+}));
 // Do not fall through to the customer support router or project routes.
 router.use((_req, res) => { res.status(404).json({ ok: false, error: { code: 'NOT_FOUND', message: 'Not found' } }); });
 export { router as masterAdminRouter };

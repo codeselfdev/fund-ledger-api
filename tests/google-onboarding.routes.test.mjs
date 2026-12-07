@@ -1,4 +1,5 @@
 import { fixtureTransactionClient, installNormalizedFixtures } from './helpers/normalized-fixtures.mjs';
+import { installOtpGuardFixture } from './helpers/otp-guard-fixture.mjs';
 import assert from 'node:assert/strict';
 import { before, after, beforeEach, test } from 'node:test';
 import express from 'express';
@@ -12,7 +13,7 @@ import { authRouter } from '../dist/modules/auth/auth.routes.js';
 import { buildGoogleAuthorizationUrl } from '../dist/modules/auth/google-oauth.service.js';
 import { verifyAccessToken } from '../dist/core/security/jwt.js';
 import { env } from '../dist/config/env.js';
-let server, url, users, tenants, projects, memberships, progresses, email, verified, validToken, writes, otpWrites, otpRows;
+let otpGuards, server, url, users, tenants, projects, memberships, progresses, email, verified, validToken, writes, otpWrites, otpRows;
 let clientId = 0, testFirebase;
 const phoneToken='isolated-verified-phone-token-for-tests';
 const nativeFetch = globalThis.fetch;
@@ -48,6 +49,7 @@ before(async () => {
   return nativeFetch(input,options);
  };
  prisma.$transaction = async fn => fn(fixtureTransactionClient(prisma)); prisma.$queryRaw = async () => [];
+ otpGuards = installOtpGuardFixture(prisma);
  prisma.otpCode.updateMany = async ({where,data}) => {
    if (!otpRows.length) return {count:1};
    let count=0; for (const row of otpRows) if (matches(row,where)) {Object.assign(row,data);count++;} return {count};
@@ -76,11 +78,11 @@ before(async () => {
     createAccount:async data=>{const row={id:`fixture-user-${users.length}`,isActive:true,identityRootId:null,...data};if(!row.id)row.id=`fixture-user-${users.length}`;users.push(row);return row;},
     updateAccount:async(where,data)=>{const row=users.find(row=>row.id===where.id);Object.assign(row,data);return row;},});
  const app=express();app.set('trust proxy',1);app.use(express.json());app.use('/onboarding',onboardingRouter);app.use('/auth',authRouter);
- app.use((error,_req,res,_next)=>res.status(error.statusCode??500).json({error:error.message,fields:error.fields}));
+ app.use((error,_req,res,_next)=>res.status(error.statusCode??500).json({error:error.message,code:error.code,fields:error.fields}));
  server=app.listen(0,'127.0.0.1');await new Promise(resolve=>server.once('listening',resolve));url=`http://127.0.0.1:${server.address().port}`;
 });
 beforeEach(()=>{
- sentEmails=[];clientId++;writes=0;otpWrites=0;otpRows=[];email='new@example.com';verified=true;validToken=true;
+ sentEmails=[];clientId++;writes=0;otpWrites=0;otpRows=[];otpGuards.clear();email='new@example.com';verified=true;validToken=true;
  users=[{id:'existing-user',tenantId:'existing-tenant',name:'Existing Owner',mobile,email:'existing@example.com',isActive:true,identityRootId:null}];
  tenants=[{id:'existing-tenant',slug:'existing',name:'Existing organization',contact:null}];
  projects=[{id:'existing-project',tenantId:'existing-tenant',name:'Existing project',projectType:'fund_shares',isActive:true,totalShares:20}];
@@ -342,7 +344,7 @@ test('only verified Google/email login proof is recorded for master access, neve
 async function withBulkSms(run) {
  const saved={key:process.env.BULKSMSBD_API_KEY,sender:process.env.BULKSMSBD_SENDER_ID,url:process.env.BULKSMSBD_API_URL,firebase:process.env.FIREBASE_WEB_API_KEY,queryRaw:prisma.$queryRaw,usage:prisma.smsDailyUsage.findMany};
  Object.assign(process.env,{BULKSMSBD_API_KEY:'test-bulksms-key',BULKSMSBD_SENDER_ID:'8809617644688',BULKSMSBD_API_URL:'https://bulksmsbd.test/api/smsapi'});delete process.env.FIREBASE_WEB_API_KEY;
- prisma.$queryRaw=async strings=>strings.join('').includes('sms_daily_usage')?[{count:1}]:[];prisma.smsDailyUsage.findMany=async()=>[];smsBodies=[];
+ prisma.$queryRaw=async (strings,...values)=>strings.join('').includes('sms_daily_usage')?[{count:1}]:saved.queryRaw(strings,...values);prisma.smsDailyUsage.findMany=async()=>[];smsBodies=[];
  try { await run(); } finally {
   for (const [name,value] of [['BULKSMSBD_API_KEY',saved.key],['BULKSMSBD_SENDER_ID',saved.sender],['BULKSMSBD_API_URL',saved.url],['FIREBASE_WEB_API_KEY',saved.firebase]]) { if (value===undefined) delete process.env[name]; else process.env[name]=value; }
   prisma.$queryRaw=saved.queryRaw;prisma.smsDailyUsage.findMany=saved.usage;
@@ -369,3 +371,27 @@ test('a BulkSMSBD code proves the phone, so a shared mobile gets account selecti
  await request('/auth/otp/request',{mobile,backend_sms:true});
  const login=await request('/auth/login',{mobile,otp:smsCode()});assert.equal(login.status,200);assert.equal(login.body.data.kind,'account_selection');assert.equal(login.body.data.accounts.length,2);
 }));
+
+test('wrong codes: 5 a day per contact, then no new codes until tomorrow; 10 in a row lock the login for support', async () => {
+ await request('/auth/otp/request',{email:'existing@example.com'});const code=deliveredCode();
+ for (const left of [4,3,2,1]) {
+  const wrong=await request('/auth/login',{email:'existing@example.com',otp:'000000'});
+  assert.equal(wrong.status,401);assert.equal(wrong.body.code,'OTP_INVALID');assert.equal(wrong.body.fields.attempts_left_today,left);
+ }
+ const fifth=await request('/auth/login',{email:'existing@example.com',otp:'000000'});assert.equal(fifth.status,429);assert.equal(fifth.body.code,'OTP_DAILY_LIMIT');
+ assert.equal((await request('/auth/login',{email:'existing@example.com',otp:code})).status,429,'even the right code waits until tomorrow');
+ const emailsBefore=sentEmails.length;const refused=await request('/auth/otp/request',{email:'existing@example.com'});
+ assert.equal(refused.status,429);assert.equal(sentEmails.length,emailsBefore,'no new code is sent');
+ // The mobile is a separate contact, and its email-fallback code still counts as one attempt.
+ const mobileWrong=await request('/auth/login',{mobile,otp:'000000'});assert.equal(mobileWrong.body.fields.attempts_left_today,4);
+ otpGuards.get('email:existing@example.com').day='2000-01-01';otpGuards.get('email:existing@example.com').consecutive_failures=9;
+ const locked=await request('/auth/login',{email:'existing@example.com',otp:'000000'});assert.equal(locked.status,423);assert.equal(locked.body.code,'OTP_LOCKED');assert.match(locked.body.error,/Contact support/);
+ assert.equal((await request('/auth/otp/request',{email:'existing@example.com'})).status,423);
+});
+
+test('a right code after wrong ones signs in and resets the in-a-row count', async () => {
+ await request('/auth/otp/request',{email:'existing@example.com'});const code=deliveredCode();
+ for (let i=0;i<2;i++) await request('/auth/login',{email:'existing@example.com',otp:'000000'});
+ const login=await request('/auth/login',{email:'existing@example.com',otp:code});assert.equal(login.status,200);
+ assert.equal(otpGuards.get('email:existing@example.com').consecutive_failures,0);assert.equal(otpGuards.get('email:existing@example.com').day_failures,2);
+});

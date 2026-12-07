@@ -618,6 +618,20 @@ model Invitation {
   @@map("invitations")
 }
 
+/// Wrong one-time codes per login contact ("mobile:+880…" or "email:…"): 5 a day, locked after 10 in a row.
+model OtpLoginGuard {
+  contact             String    @id
+  day                 DateTime  @db.Date
+  dayFailures         Int       @default(0) @map("day_failures")
+  consecutiveFailures Int       @default(0) @map("consecutive_failures")
+  lastFailedAt        DateTime? @map("last_failed_at")
+  lockedAt            DateTime? @map("locked_at")
+  updatedAt           DateTime  @default(now()) @map("updated_at")
+
+  @@index([lockedAt])
+  @@map("otp_login_guards")
+}
+
 model SmsDailyUsage {
   scope String
   day DateTime @db.Date

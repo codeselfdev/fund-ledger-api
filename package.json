@@ -24,6 +24,7 @@
     "construction:migration:recover": "node scripts/recover-construction-migration.mjs",
     "whatsapp:check": "node scripts/check-whatsapp.mjs",
     "sms:check": "node scripts/check-bulksmsbd.mjs",
+    "otp:unlock": "node scripts/otp-unlock.mjs",
     "telegram:buttons": "node scripts/configure-telegram-webhook.mjs"
   },
   "dependencies": {
