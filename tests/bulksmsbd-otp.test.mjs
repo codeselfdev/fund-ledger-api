@@ -5,7 +5,7 @@ import bcrypt from 'bcryptjs';
 import nodemailer from 'nodemailer';
 import { prisma } from '../dist/core/prisma/client.js';
 import { env } from '../dist/config/env.js';
-import { smsDay, requestLoginOtp } from '../dist/modules/auth/otp-delivery.service.js';
+import { smsDay, requestLoginOtp, reserveSmsScopes } from '../dist/modules/auth/otp-delivery.service.js';
 import { isBangladeshiMobile, otpSmsText } from '../dist/modules/auth/bulksmsbd.js';
 import { smsOtpContact, verifyOtp } from '../dist/modules/auth/auth.service.js';
 
@@ -29,6 +29,10 @@ beforeEach(() => {
     const key = scope + ':' + day, count = usage.get(key) ?? 0;
     if (count >= limit) return [];
     usage.set(key, count + 1); return [{ count: count + 1 }];
+  };
+  prisma.$executeRaw = async (strings, scope, day) => {
+    assert.match(strings.join('?'), /count = count - 1/);
+    const key = scope + ':' + day; if ((usage.get(key) ?? 0) > 0) usage.set(key, usage.get(key) - 1); return 1;
   };
   prisma.smsDailyUsage.findMany = async ({ where }) => where.scope.in.map(scope => ({ scope, count: usage.get(scope + ':' + where.day.toISOString().slice(0, 10)) ?? 0 }));
   prisma.otpCode.updateMany = async () => ({ count: 0 });
@@ -76,14 +80,19 @@ test('older app builds and non-Bangladeshi numbers keep the Firebase flow', asyn
   assert.equal(posts.length, 0);
 });
 
-test('a rejected or timed-out send falls back to email and keeps the reserved allowance', async () => {
+test('an SMS BulkSMSBD refuses costs nothing; a timed-out one keeps its slot because it may have arrived', async () => {
+  const day = smsDay();
   reply = () => Response.json({ response_code: 1007, error_message: 'Balance Insufficient' });
   const rejected = await request();
-  assert.equal(rejected.delivery, 'email'); assert.equal(emails.length, 1); assert.equal(usage.get('tenant:tenant-a:' + smsDay()), 1);
+  assert.equal(rejected.delivery, 'email'); assert.equal(rejected.sms_limit_reached, false); assert.equal(emails.length, 1);
+  assert.equal(usage.get('tenant:tenant-a:' + day), 0); assert.equal(usage.get('provider:bulksmsbd:' + day), 0);
+  // Refusals never add up to "Daily SMS limit reached".
+  for (let i = 0; i < 3; i++) await assert.rejects(request({ users: [], signup: true }), error => error.statusCode === 503);
   reply = () => { throw Object.assign(new Error('timed out'), { name: 'TimeoutError' }); };
-  assert.equal((await request()).delivery, 'email'); assert.equal(posts.length, 2); assert.equal(emails.length, 2);
+  assert.equal((await request()).delivery, 'email'); assert.equal(usage.get('tenant:tenant-a:' + day), 1); assert.equal(usage.get('provider:bulksmsbd:' + day), 1);
   reply = () => new Response('<html>gateway error</html>', { status: 200 });
-  await assert.rejects(request({ users: [], signup: true }), error => error.statusCode === 503);
+  await assert.rejects(request({ users: [], signup: true, mobile: '+8801711000009' }), error => error.statusCode === 503);
+  assert.equal([...usage.entries()].find(([key]) => key.startsWith('signup:') && key.endsWith(day) && usage.get(key) > 0 && key.includes('signup:'))?.[1] ?? 0, 1);
 });
 
 test('the two-per-organization daily allowance still applies', async () => {
@@ -98,6 +107,19 @@ test('the platform-wide daily cap protects the SMS balance', async () => {
   assert.equal((await request()).delivery, 'sms');
   const capped = await request({ users: [{ ...user, id: 'other', tenantId: 'tenant-b', email: 'other@example.test' }] });
   assert.equal(capped.delivery, 'email'); assert.equal(capped.sms_limit_reached, false); assert.equal(posts.length, 1);
+  // Hitting the platform cap must not use up the organization's or the new number's own allowance.
+  assert.equal(usage.get('tenant:tenant-b:' + smsDay()) ?? 0, 0);
+  for (let i = 0; i < 3; i++) await assert.rejects(request({ users: [], signup: true, mobile: '+8801913000001' }), error => error.statusCode === 503);
+  assert.equal([...usage.keys()].some(key => key.startsWith('signup:') && usage.get(key) > 0), false);
+});
+
+test('reservations are all or nothing and say which allowance is full', async () => {
+  const day = '2026-12-07';
+  usage.set('b:' + day, 2);
+  assert.deepEqual(await reserveSmsScopes([{ scope: 'a', limit: 2 }, { scope: 'b', limit: 2 }], day), { ok: false, full: 'b' });
+  assert.equal(usage.get('a:' + day) ?? 0, 0);
+  assert.deepEqual(await reserveSmsScopes([{ scope: 'a', limit: 2 }, { scope: 'c', limit: 500 }], day), { ok: true });
+  assert.equal(usage.get('a:' + day), 1); assert.equal(usage.get('c:' + day), 1);
 });
 
 test('SMS codes are looked up only under their exact sms: key', async () => {
@@ -117,8 +139,9 @@ test('a database check that rejects the platform cap row falls back to email ins
     return reserve(strings, scope, day, limit);
   };
   const response = await request();
-  assert.equal(response.delivery, 'email'); assert.equal(posts.length, 0); assert.equal(emails.length, 1);
-  await assert.rejects(request({ users: [], signup: true }), error => error.statusCode === 503);
+  assert.equal(response.delivery, 'email'); assert.equal(response.sms_limit_reached, false); assert.equal(posts.length, 0); assert.equal(emails.length, 1);
+  for (let i = 0; i < 3; i++) await assert.rejects(request({ users: [], signup: true }), error => error.statusCode === 503);
+  assert.equal([...usage.values()].some(count => count > 0), false);
 });
 
 test('the scope-limits migration replaces the 0-2 check with a non-negative one', async () => {

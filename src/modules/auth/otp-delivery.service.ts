@@ -10,17 +10,21 @@ export function smsDay(now = new Date()) {
   return new Intl.DateTimeFormat("en-CA", { timeZone: SMS_DAY_TIMEZONE, year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
 }
 
-class SmsLimitReached extends Error {}
+class SmsLimitReached extends Error {
+  constructor(readonly scope: string) { super(`SMS limit reached for ${scope}`); }
+}
 
 export type SmsScope = { scope: string; limit: number };
+/** `full`: the scope that had no slot left, or null when the database refused the reservation for another reason. */
+export type SmsReservation = { ok: true } | { ok: false; full: string | null };
 
 /** Atomic reservations survive restarts and serialize concurrent sends across API instances. */
 export async function reserveSms(scopes: string[], day = smsDay(), limit = SMS_DAILY_LIMIT) {
-  return reserveSmsScopes(scopes.map(scope => ({ scope, limit })), day);
+  return (await reserveSmsScopes(scopes.map(scope => ({ scope, limit })), day)).ok;
 }
 
 /** Reserves one slot in every scope, each with its own limit. If any scope is full, none is used. */
-export async function reserveSmsScopes(items: SmsScope[], day = smsDay()) {
+export async function reserveSmsScopes(items: SmsScope[], day = smsDay()): Promise<SmsReservation> {
   const limits = new Map(items.map(item => [item.scope, item.limit]));
   try {
     await prisma.$transaction(async tx => {
@@ -31,16 +35,16 @@ export async function reserveSmsScopes(items: SmsScope[], day = smsDay()) {
           INSERT INTO sms_daily_usage (scope, day, count) VALUES (${scope}, ${day}::date, 1)
           ON CONFLICT (scope, day) DO UPDATE SET count = sms_daily_usage.count + 1
           WHERE sms_daily_usage.count < ${limit} RETURNING count`;
-        if (!rows.length) throw new SmsLimitReached();
+        if (!rows.length) throw new SmsLimitReached(scope);
       }
     });
-    return true;
+    return { ok: true };
   } catch (error) {
-    if (error instanceof SmsLimitReached) return false;
-    // A database check that is stricter than this scope's limit must not fail a login: treat it as the limit.
+    if (error instanceof SmsLimitReached) return { ok: false, full: error.scope };
+    // A database check that is stricter than this scope's limit must not fail a login: nothing is reserved.
     if (isCheckViolation(error)) {
       console.error("[sms] sms_daily_usage check rejected a reservation; apply migration 20261207180000_sms_usage_scope_limits");
-      return false;
+      return { ok: false, full: null };
     }
     throw error;
   }
@@ -106,11 +110,11 @@ export async function requestLoginOtp(input: {
     // The person's allowance and the platform-wide cap (protects the SMS balance) are reserved together,
     // so hitting the cap never uses up the person's own allowance.
     const reserved = [...scopes, BULKSMSBD_DAILY_SCOPE];
-    if (!await reserveSmsScopes([...scopes.map(scope => ({ scope, limit: SMS_DAILY_LIMIT })), { scope: BULKSMSBD_DAILY_SCOPE, limit: bulkSms.dailyLimit }], day)) {
-      const cap = await prisma.smsDailyUsage.findMany({ where: { scope: { in: [BULKSMSBD_DAILY_SCOPE] }, day: new Date(`${day}T00:00:00Z`) } });
-      const capReached = cap.some(row => row.count >= bulkSms.dailyLimit);
-      if (capReached) console.error("[sms] BulkSMSBD daily cap reached; using email fallback");
-      return sendEmail(!capReached);
+    const reservation = await reserveSmsScopes([...scopes.map(scope => ({ scope, limit: SMS_DAILY_LIMIT })), { scope: BULKSMSBD_DAILY_SCOPE, limit: bulkSms.dailyLimit }], day);
+    if (!reservation.ok) {
+      // Only the person's own allowance is "their" limit; the platform cap or a database refusal means SMS is unavailable.
+      if (reservation.full === BULKSMSBD_DAILY_SCOPE) console.error("[sms] BulkSMSBD daily cap reached; using email fallback");
+      return sendEmail(reservation.full !== null && reservation.full !== BULKSMSBD_DAILY_SCOPE);
     }
     // SMS codes live under their own key: they prove the phone, unlike codes sent to an account email.
     const code = await createOtp(smsOtpContact(mobile));

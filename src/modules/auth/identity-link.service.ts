@@ -60,9 +60,11 @@ export async function requestIdentityLink(accountId: string, input: { mobile?: s
   if (!config) throw serviceUnavailable("SMS codes are not set up yet. Link this login with its email instead.");
   const day = smsDay();
   const scopes = [`link:${group.rootId}`, BULKSMSBD_DAILY_SCOPE];
-  if (!await reserveSmsScopes([{ scope: scopes[0], limit: SMS_DAILY_LIMIT }, { scope: BULKSMSBD_DAILY_SCOPE, limit: config.dailyLimit }], day)) {
+  const reservation = await reserveSmsScopes([{ scope: scopes[0], limit: SMS_DAILY_LIMIT }, { scope: BULKSMSBD_DAILY_SCOPE, limit: config.dailyLimit }], day);
+  if (!reservation.ok && reservation.full === scopes[0]) {
     throw new ApiError(429, "SMS_DAILY_LIMIT", "You have used today's 2 linking SMS. Link with email or Google, or try again tomorrow.");
   }
+  if (!reservation.ok) throw serviceUnavailable("SMS is unavailable right now. Link with email or Google instead.");
   const code = await createOtp(linkCodeContact(contact));
   const result = await sendBulkSmsBdOtp(config, contact.value, code);
   if (!result.ok) {
