@@ -23,6 +23,7 @@
     "trials:extend:prod": "node dist/scripts/extend-trials.js",
     "construction:migration:recover": "node scripts/recover-construction-migration.mjs",
     "whatsapp:check": "node scripts/check-whatsapp.mjs",
+    "sms:check": "node scripts/check-bulksmsbd.mjs",
     "telegram:buttons": "node scripts/configure-telegram-webhook.mjs"
   },
   "dependencies": {

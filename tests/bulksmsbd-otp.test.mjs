@@ -2,6 +2,7 @@ import { fixtureTransactionClient, installAccountReadFixtures } from './helpers/
 import test, { beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import bcrypt from 'bcryptjs';
+import { createHash } from 'node:crypto';
 import nodemailer from 'nodemailer';
 import { prisma } from '../dist/core/prisma/client.js';
 import { env } from '../dist/config/env.js';
@@ -92,7 +93,8 @@ test('an SMS BulkSMSBD refuses costs nothing; a timed-out one keeps its slot bec
   assert.equal((await request()).delivery, 'email'); assert.equal(usage.get('tenant:tenant-a:' + day), 1); assert.equal(usage.get('provider:bulksmsbd:' + day), 1);
   reply = () => new Response('<html>gateway error</html>', { status: 200 });
   await assert.rejects(request({ users: [], signup: true, mobile: '+8801711000009' }), error => error.statusCode === 503);
-  assert.equal([...usage.entries()].find(([key]) => key.startsWith('signup:') && key.endsWith(day) && usage.get(key) > 0 && key.includes('signup:'))?.[1] ?? 0, 1);
+  // An unreadable reply is not a refusal: the SMS may have gone out, so the number's slot stays used.
+  assert.equal(usage.get(`signup:${createHash('sha256').update('+8801711000009').digest('hex')}:${day}`), 1);
 });
 
 test('the two-per-organization daily allowance still applies', async () => {

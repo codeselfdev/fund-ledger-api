@@ -19,8 +19,21 @@ When `BULKSMSBD_API_KEY` and `BULKSMSBD_SENDER_ID` are set, a request with `back
 - The API creates a 6-digit code (5-minute expiry), stores only its bcrypt hash under `sms:+880…`, and POSTs `Your Fund Nesta OTP is 123456` to `https://bulksmsbd.net/api/smsapi` with `type=text`, `number=8801…` and `senderid`. The API key is sent in the HTTPS body, never in a URL or log. Only `response_code` 202 counts as accepted.
 - The response is `{ sent: true, delivery: "sms" }` with no `verification_id`; the app signs in with `POST /v1/auth/login { mobile, otp }`.
 - SMS codes prove the phone, so they behave like Firebase phone tokens: an unregistered mobile gets a `signup_token`, and a mobile shared by several accounts gets account selection. Email-fallback codes keep their stricter rules and can never be used as SMS codes, or the reverse.
-- No reCAPTCHA is involved. Sends still use the two-per-tenant (or two-per-number before signup) daily allowance and the route's 10-per-minute IP limit, plus a platform-wide daily cap `BULKSMSBD_DAILY_LIMIT` (default 500) on the `provider:bulksmsbd` scope. A rejection, timeout or exhausted cap falls back to the account email, as with Firebase failures.
+- No reCAPTCHA is involved. Sends still use the two-per-tenant (or two-per-number before signup) daily allowance and the route's 10-per-minute IP limit, plus a platform-wide daily cap `BULKSMSBD_DAILY_LIMIT` (default 500) on the `provider:bulksmsbd` scope. The person's allowance and the platform cap are reserved in one transaction, so a capped request uses up neither. A rejection, timeout or exhausted cap falls back to the account email, as with Firebase failures.
+- When BulkSMSBD answers with a refusal code, nothing was sent, so the reserved slots are given back. A timeout or unreadable reply keeps them, because the SMS may have been delivered.
 - If BulkSMSBD returns 1032 (IP not whitelisted), add the API server's outbound IP in the BulkSMSBD panel.
+
+### Checking BulkSMSBD on a server
+
+Run the check inside the API container, so it uses the same environment and outgoing IP as the API (`docker exec -it <api-container> npm run sms:check -- 01XXXXXXXXX`):
+
+```sh
+npm run sms:check -- 01XXXXXXXXX          # config, migration, today's counts, outgoing IP, balance; sends nothing
+npm run sms:check -- 01XXXXXXXXX --send   # also sends one real test SMS (does not use the allowance; the code cannot sign in)
+npm run sms:check -- 01XXXXXXXXX --reset  # clears today's count for that number, for testing
+```
+
+Each line is `OK`, `INFO` or `CHECK`, and a refusal is shown with BulkSMSBD's code and meaning (for example 1007 balance, 1011 wrong API key, 1032 IP not whitelisted). The API key is never printed. Production also logs `[sms] BulkSMSBD did not accept the OTP (http …, code …)` for every refused send.
 
 Organization summaries include `owner` (name, optional email/mobile, login time/platform) and `last_active_at`. The owner is the earliest active owner account, including owners without a financial Member record. Google placeholder mobiles are omitted. Organization last active is the latest authenticated activity across all of its users, including web sessions. The internal operator authentication remains unchanged.
 
