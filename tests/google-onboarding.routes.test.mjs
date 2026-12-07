@@ -18,7 +18,7 @@ const phoneToken='isolated-verified-phone-token-for-tests';
 const nativeFetch = globalThis.fetch;
 const originalTransport = nodemailer.createTransport;
 const originalSmtp = { ...env.smtp };
-let sentEmails = [];
+let sentEmails = [], smsBodies = [];
 const deliveredCode = () => { const code = sentEmails.at(-1)?.text.match(/\b\d{6}\b/)?.[0]; assert.match(code, /^\d{6}$/); return code; };
 const mobile = '+8801711000009', token = 'isolated-google-token-for-tests';
 const matches = (row, where = {}) => Object.entries(where).every(([key,value]) => {
@@ -44,6 +44,7 @@ before(async () => {
  globalThis.fetch = async (input, options) => {
   if (String(input).startsWith('https://oauth2.googleapis.com/tokeninfo')) return new Response(JSON.stringify({ aud:'953182652005-5q814sgq7bhvki19pj8lkhen1ek7dk57.apps.googleusercontent.com',sub:'google-test-user',email,name:'Google Owner',email_verified:verified }),{status:validToken?200:401});
   if (String(input)==='https://oauth2.googleapis.com/token') return new Response(JSON.stringify({id_token:token}),{status:200});
+  if (String(input)==='https://bulksmsbd.test/api/smsapi') { smsBodies.push(Object.fromEntries(new URLSearchParams(String(options.body)))); return Response.json({response_code:202}); }
   return nativeFetch(input,options);
  };
  prisma.$transaction = async fn => fn(fixtureTransactionClient(prisma)); prisma.$queryRaw = async () => [];
@@ -69,7 +70,8 @@ before(async () => {
  prisma.session.create = async ({data}) => ({id:'fixture-session',...data});prisma.session.update = async()=>({});
  prisma.activity.create = async ({data}) => data;
  prisma.otpCode.create = async ({data}) => {otpWrites++;const row={id:`otp-${otpWrites}`,createdAt:new Date(),consumedAt:null,...data};otpRows.push(row);return row;};
- prisma.otpCode.findFirst = async ({where}) => otpRows.length ? otpRows.filter(row=>matches(row,where)).at(-1) ?? null : ({id:'old-otp',codeHash:await bcrypt.hash('123456',4)});prisma.otpCode.update=async()=>({});
+ // An empty table stands for an older email-fallback code, which is stored under the mobile, never an sms: key.
+ prisma.otpCode.findFirst = async ({where}) => otpRows.length ? otpRows.filter(row=>matches(row,where)).at(-1) ?? null : String(where.mobile).startsWith('sms:') ? null : ({id:'old-otp',codeHash:await bcrypt.hash('123456',4)});prisma.otpCode.update=async()=>({});
   installNormalizedFixtures(prisma,{users:()=>users,tenants:()=>tenants,memberships:()=>memberships,projects:()=>projects,
     createAccount:async data=>{const row={id:`fixture-user-${users.length}`,isActive:true,identityRootId:null,...data};if(!row.id)row.id=`fixture-user-${users.length}`;users.push(row);return row;},
     updateAccount:async(where,data)=>{const row=users.find(row=>row.id===where.id);Object.assign(row,data);return row;},});
@@ -336,3 +338,34 @@ test('only verified Google/email login proof is recorded for master access, neve
   assert.equal(issued.at(-1).verifiedEmail,'existing@example.com');
  } finally { prisma.session.create=original; }
 });
+
+async function withBulkSms(run) {
+ const saved={key:process.env.BULKSMSBD_API_KEY,sender:process.env.BULKSMSBD_SENDER_ID,url:process.env.BULKSMSBD_API_URL,firebase:process.env.FIREBASE_WEB_API_KEY,queryRaw:prisma.$queryRaw,usage:prisma.smsDailyUsage.findMany};
+ Object.assign(process.env,{BULKSMSBD_API_KEY:'test-bulksms-key',BULKSMSBD_SENDER_ID:'8809617644688',BULKSMSBD_API_URL:'https://bulksmsbd.test/api/smsapi'});delete process.env.FIREBASE_WEB_API_KEY;
+ prisma.$queryRaw=async strings=>strings.join('').includes('sms_daily_usage')?[{count:1}]:[];prisma.smsDailyUsage.findMany=async()=>[];smsBodies=[];
+ try { await run(); } finally {
+  for (const [name,value] of [['BULKSMSBD_API_KEY',saved.key],['BULKSMSBD_SENDER_ID',saved.sender],['BULKSMSBD_API_URL',saved.url],['FIREBASE_WEB_API_KEY',saved.firebase]]) { if (value===undefined) delete process.env[name]; else process.env[name]=value; }
+  prisma.$queryRaw=saved.queryRaw;prisma.smsDailyUsage.findMany=saved.usage;
+ }
+}
+const smsCode=()=>{const code=smsBodies.at(-1)?.message.match(/^Your Fund Nesta OTP is (\d{6})$/)?.[1];assert.match(code,/^\d{6}$/);return code;};
+test('a BulkSMSBD code signs in a Bangladeshi mobile and is single use',async()=>withBulkSms(async()=>{
+ const sent=await request('/auth/otp/request',{mobile,backend_sms:true});assert.equal(sent.status,200);assert.equal(sent.body.data.delivery,'sms');assert.equal(sent.body.data.verification_id,undefined);
+ assert.equal(smsBodies[0].number,'8801711000009');assert.equal(sentEmails.length,0);
+ const code=smsCode();const login=await request('/auth/login',{mobile,otp:code});assert.equal(login.status,200);assert.equal(login.body.data.user.id,'existing-user');assert.ok(login.body.data.token);
+ const again=await request('/auth/login',{mobile,otp:code});assert.equal(again.status,401);
+}));
+test('a BulkSMSBD code for an unregistered mobile returns a signup proof instead of logging in',async()=>withBulkSms(async()=>{
+ const fresh='+8801811000123';
+ const sent=await request('/auth/otp/request',{mobile:fresh,backend_sms:true,signup:true});assert.equal(sent.status,200);assert.equal(sent.body.data.delivery,'sms');
+ const login=await request('/auth/login',{mobile:fresh,otp:smsCode()});assert.equal(login.status,200);
+ assert.equal(login.body.data.kind,'signup');assert.equal(login.body.data.provider,'mobile');assert.equal(login.body.data.mobile,fresh);assert.ok(login.body.data.signup_token);
+}));
+test('a BulkSMSBD code proves the phone, so a shared mobile gets account selection, not the email-code refusal',async()=>withBulkSms(async()=>{
+ tenants.push({id:'second-tenant',slug:'second-org',name:'Second organization',contact:null});
+ users.push({id:'second-user',tenantId:'second-tenant',name:'Second Account',mobile,email:'other@example.com',isActive:true,identityRootId:null});
+ projects.push({id:'second-project',tenantId:'second-tenant',name:'Second project',projectType:'accounting',isActive:true});
+ memberships.push({id:'second-role',tenantId:'second-tenant',projectId:'second-project',userId:'second-user',role:'owner',memberId:null,isActive:true});
+ await request('/auth/otp/request',{mobile,backend_sms:true});
+ const login=await request('/auth/login',{mobile,otp:smsCode()});assert.equal(login.status,200);assert.equal(login.body.data.kind,'account_selection');assert.equal(login.body.data.accounts.length,2);
+}));

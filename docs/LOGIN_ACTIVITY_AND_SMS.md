@@ -12,6 +12,16 @@ After the allowance is used, codes go only to the account's existing email. The 
 
 The cap covers API-mediated sends. **Older released clients that call Firebase directly bypass this API quota.** Upgrade/retire those clients during rollout. Firebase's public phone-auth endpoint itself cannot enforce an application tenant's quota; a provider-level blocking policy is needed if a strict cap must also cover legacy or independently constructed direct Firebase calls.
 
+## BulkSMSBD for Bangladeshi mobiles
+
+When `BULKSMSBD_API_KEY` and `BULKSMSBD_SENDER_ID` are set, a request with `backend_sms: true` for a Bangladeshi mobile (`+8801[3-9]XXXXXXXX`) is sent through BulkSMSBD instead of Firebase. Other numbers, and older app builds that do not send `backend_sms`, keep the Firebase/email flow.
+
+- The API creates a 6-digit code (5-minute expiry), stores only its bcrypt hash under `sms:+880…`, and POSTs `Your Fund Nesta OTP is 123456` to `https://bulksmsbd.net/api/smsapi` with `type=text`, `number=8801…` and `senderid`. The API key is sent in the HTTPS body, never in a URL or log. Only `response_code` 202 counts as accepted.
+- The response is `{ sent: true, delivery: "sms" }` with no `verification_id`; the app signs in with `POST /v1/auth/login { mobile, otp }`.
+- SMS codes prove the phone, so they behave like Firebase phone tokens: an unregistered mobile gets a `signup_token`, and a mobile shared by several accounts gets account selection. Email-fallback codes keep their stricter rules and can never be used as SMS codes, or the reverse.
+- No reCAPTCHA is involved. Sends still use the two-per-tenant (or two-per-number before signup) daily allowance and the route's 10-per-minute IP limit, plus a platform-wide daily cap `BULKSMSBD_DAILY_LIMIT` (default 500) on the `provider:bulksmsbd` scope. A rejection, timeout or exhausted cap falls back to the account email, as with Firebase failures.
+- If BulkSMSBD returns 1032 (IP not whitelisted), add the API server's outbound IP in the BulkSMSBD panel.
+
 Organization summaries include `owner` (name, optional email/mobile, login time/platform) and `last_active_at`. The owner is the earliest active owner account, including owners without a financial Member record. Google placeholder mobiles are omitted. Organization last active is the latest authenticated activity across all of its users, including web sessions. The internal operator authentication remains unchanged.
 
 Validation:

@@ -18,7 +18,7 @@ import { requireAuthContext } from "../../core/security/auth.context.js";
 import { hashToken } from "../../core/security/jwt.js";
 import { validateBody } from "../../core/validation/validate.js";
 import { switchImpersonationProject, stopImpersonation } from "./impersonation.service.js";
-import { findActiveUsersByEmail, findActiveUsersByMobile, issueLoginSession, resolveFirebaseIdentity, verifyOtp } from "./auth.service.js";
+import { findActiveUsersByEmail, findActiveUsersByMobile, issueLoginSession, resolveFirebaseIdentity, smsOtpContact, verifyOtp } from "./auth.service.js";
 import { writeAudit } from "../../core/audit/audit.service.js";
 import { buildGoogleAuthorizationUrl, handleGoogleOAuthCallback, resolveGoogleAuthTicket, sendOAuthResult, signupWithGoogleTicket } from "./google-oauth.service.js";
 import { evaluateSubscription } from "../../core/subscription/subscription.service.js";
@@ -39,7 +39,8 @@ const otpRequestSchema = z.object({
   mobile: z.string().regex(/^\+[1-9]\d{6,14}$/, "Enter a mobile number with country code").optional(),
   email: z.string().trim().email().max(254).optional(),
   recaptcha_token: z.string().min(1).max(10000).optional(),
-  signup: z.boolean().optional()
+  signup: z.boolean().optional(),
+  backend_sms: z.boolean().optional()
 }).refine(value => Boolean(value.email) !== Boolean(value.mobile), { message: "Enter either email or mobile" });
 
 const loginSchema = z
@@ -134,7 +135,7 @@ router.post("/otp/request", rateLimit({ windowMs: 60_000, limit: 10, standardHea
   const mobile = body.mobile!;
   if (body.signup) await assertSignupMobileAvailable(mobile);
   const users = await findActiveUsersByMobile(mobile, undefined, false);
-  return ok(res, await requestLoginOtp({ mobile, users, recaptchaToken: body.recaptcha_token, signup: body.signup }));
+  return ok(res, await requestLoginOtp({ mobile, users, recaptchaToken: body.recaptcha_token, signup: body.signup, backendSms: body.backend_sms }));
 }));
 
 router.post("/login", rateLimit({ windowMs: 15 * 60_000, limit: 30, standardHeaders: true, legacyHeaders: false }), validateBody(loginSchema), asyncHandler(async (req, res) => {
@@ -193,6 +194,12 @@ router.post("/login", rateLimit({ windowMs: 15 * 60_000, limit: 30, standardHead
     const allUsers = await findActiveUsersByEmail(email);
     if (!allUsers.length) return ok(res, verifiedSignup({ provider: "email", email }));
     users = body.tenant_slug ? await findActiveUsersByEmail(email, body.tenant_slug) : allUsers;
+  } else if (body.mobile && await verifyOtp(smsOtpContact(body.mobile), body.otp)) {
+    // A code delivered by SMS proves the phone, exactly like a verified Firebase phone token.
+    const mobile = `+${body.mobile.replace(/\D/g, "")}`;
+    const allUsers = await findActiveUsersByMobile(mobile);
+    if (!allUsers.length) return ok(res, verifiedSignup({ provider: "mobile", mobile }));
+    users = body.tenant_slug ? await findActiveUsersByMobile(mobile, body.tenant_slug) : allUsers;
   } else {
     const mobile = body.mobile?.trim() ?? "";
     const validOtp = await verifyOtp(mobile, body.otp);

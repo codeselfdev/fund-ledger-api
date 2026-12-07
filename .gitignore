@@ -6,3 +6,7 @@ coverage
 *.log
 # Local upload storage directory (not the source module)
 /storage/uploads
+
+# Local env files hold real credentials; never commit them (only .env.example is tracked).
+.env.local
+.env.*.local

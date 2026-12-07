@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { prisma } from "../../core/prisma/client.js";
 import { ApiError, badRequest, serviceUnavailable } from "../../core/http/api-error.js";
-import { issueOtp } from "./auth.service.js";
+import { createOtp, issueOtp, smsOtpContact } from "./auth.service.js";
+import { BULKSMSBD_DAILY_SCOPE, bulkSmsBdConfig, isBangladeshiMobile, sendBulkSmsBdOtp } from "./bulksmsbd.js";
 
 export const SMS_DAILY_LIMIT = 2;
 export const SMS_DAY_TIMEZONE = "Asia/Dhaka";
@@ -12,7 +13,7 @@ export function smsDay(now = new Date()) {
 class SmsLimitReached extends Error {}
 
 /** Atomic reservations survive restarts and serialize concurrent sends across API instances. */
-export async function reserveSms(scopes: string[], day = smsDay()) {
+export async function reserveSms(scopes: string[], day = smsDay(), limit = SMS_DAILY_LIMIT) {
   try {
     await prisma.$transaction(async tx => {
       // Consistent lock order also prevents deadlocks for shared/linked identities.
@@ -20,7 +21,7 @@ export async function reserveSms(scopes: string[], day = smsDay()) {
         const rows = await tx.$queryRaw<{ count: number }[]>`
           INSERT INTO sms_daily_usage (scope, day, count) VALUES (${scope}, ${day}::date, 1)
           ON CONFLICT (scope, day) DO UPDATE SET count = sms_daily_usage.count + 1
-          WHERE sms_daily_usage.count < ${SMS_DAILY_LIMIT} RETURNING count`;
+          WHERE sms_daily_usage.count < ${limit} RETURNING count`;
         if (!rows.length) throw new SmsLimitReached();
       }
     });
@@ -34,9 +35,13 @@ export async function reserveSms(scopes: string[], day = smsDay()) {
 type OtpUser = { id: string; tenantId: string; email: string | null };
 export async function requestLoginOtp(input: {
   mobile: string; users: OtpUser[]; recaptchaToken?: string; signup?: boolean;
+  /** The app can verify a server-issued SMS code (newer builds). Older builds only understand Firebase SMS. */
+  backendSms?: boolean;
 }) {
   const { mobile, users } = input;
   const apiKey = process.env.FIREBASE_WEB_API_KEY?.trim();
+  // Bangladeshi mobiles get their code from BulkSMSBD: no reCAPTCHA step, the server issues and checks the code.
+  const bulkSms = input.backendSms && isBangladeshiMobile(mobile) ? bulkSmsBdConfig() : null;
   const scopes = [...new Set(users.map(user => `tenant:${user.tenantId}`))];
   // Before signup there is no tenant yet. Bound retries using a hashed phone scope.
   if (!scopes.length) scopes.push(`signup:${createHash("sha256").update(mobile).digest("hex")}`);
@@ -62,11 +67,30 @@ export async function requestLoginOtp(input: {
       ...(masked ? { masked_email: masked } : {}) };
   };
 
-  if (!apiKey) return sendEmail(false);
+  if (!apiKey && !bulkSms) return sendEmail(false);
   const day = smsDay();
   // Avoid asking for reCAPTCHA when email fallback is already known to be necessary.
   const used = await prisma.smsDailyUsage.findMany({ where: { scope: { in: scopes }, day: new Date(`${day}T00:00:00Z`) } });
   if (used.some(row => row.count >= SMS_DAILY_LIMIT)) return sendEmail(true);
+
+  if (bulkSms) {
+    if (!await reserveSms(scopes, day)) return sendEmail(true);
+    // A platform-wide daily cap protects the SMS balance from scripted requests.
+    if (!await reserveSms([BULKSMSBD_DAILY_SCOPE], day, bulkSms.dailyLimit)) {
+      console.error("[sms] BulkSMSBD daily cap reached; using email fallback");
+      return sendEmail(false);
+    }
+    // SMS codes live under their own key: they prove the phone, unlike codes sent to an account email.
+    const code = await createOtp(smsOtpContact(mobile));
+    const result = await sendBulkSmsBdOtp(bulkSms, mobile, code);
+    // Keep reservations on failure: the provider may already have accepted the SMS.
+    if (!result.ok) {
+      console.error(`[sms] BulkSMSBD did not accept the OTP (${result.reason})`);
+      return sendEmail(false);
+    }
+    return { sent: true, emailed: false, delivery: "sms" as const, sms_limit_reached: false };
+  }
+  if (!apiKey) return sendEmail(false);
   if (!input.recaptchaToken) return { sent: false, delivery: "recaptcha" as const, emailed: false };
   if (!await reserveSms(scopes, day)) return sendEmail(true);
 

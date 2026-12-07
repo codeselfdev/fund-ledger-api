@@ -1,0 +1,111 @@
+import { fixtureTransactionClient, installAccountReadFixtures } from './helpers/normalized-fixtures.mjs';
+import test, { beforeEach, after } from 'node:test';
+import assert from 'node:assert/strict';
+import bcrypt from 'bcryptjs';
+import nodemailer from 'nodemailer';
+import { prisma } from '../dist/core/prisma/client.js';
+import { env } from '../dist/config/env.js';
+import { smsDay, requestLoginOtp } from '../dist/modules/auth/otp-delivery.service.js';
+import { isBangladeshiMobile, otpSmsText } from '../dist/modules/auth/bulksmsbd.js';
+import { smsOtpContact, verifyOtp } from '../dist/modules/auth/auth.service.js';
+
+const nativeFetch = globalThis.fetch;
+const originalTransport = nodemailer.createTransport;
+const ENV_KEYS = ['FIREBASE_WEB_API_KEY', 'BULKSMSBD_API_KEY', 'BULKSMSBD_SENDER_ID', 'BULKSMSBD_API_URL', 'BULKSMSBD_DAILY_LIMIT', 'NODE_ENV'];
+const savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
+let usage, posts, firebase, emails, otpRows, reply;
+const user = { id: 'owner', tenantId: 'tenant-a', email: 'owner@example.test' };
+const API = 'https://bulksmsbd.test/api/smsapi';
+
+beforeEach(() => {
+  Object.assign(process.env, { FIREBASE_WEB_API_KEY: 'test-firebase-key', BULKSMSBD_API_KEY: 'test-bulksms-key', BULKSMSBD_SENDER_ID: '8809617644688', BULKSMSBD_API_URL: API, NODE_ENV: 'production' });
+  delete process.env.BULKSMSBD_DAILY_LIMIT;
+  usage = new Map(); posts = []; firebase = []; emails = []; otpRows = []; reply = () => Response.json({ response_code: 202, message_id: 1, success_message: 'SMS Submitted Successfully', error_message: '' });
+  env.smtp.user = 'test'; env.smtp.pass = 'test';
+  nodemailer.createTransport = () => ({ sendMail: async message => { emails.push(message); } });
+  prisma.$transaction = async fn => { const snapshot = new Map(usage); try { return await fn(fixtureTransactionClient(prisma)); } catch (error) { usage = snapshot; throw error; } };
+  prisma.$queryRaw = async (strings, scope, day, limit) => {
+    if (strings.join('').includes('pg_advisory_xact_lock')) return [];
+    const key = scope + ':' + day, count = usage.get(key) ?? 0;
+    if (count >= limit) return [];
+    usage.set(key, count + 1); return [{ count: count + 1 }];
+  };
+  prisma.smsDailyUsage.findMany = async ({ where }) => where.scope.in.map(scope => ({ scope, count: usage.get(scope + ':' + where.day.toISOString().slice(0, 10)) ?? 0 }));
+  prisma.otpCode.updateMany = async () => ({ count: 0 });
+  prisma.otpCode.create = async ({ data }) => { otpRows.push(data); return data; };
+  globalThis.fetch = async (url, options) => {
+    if (String(url).startsWith('https://identitytoolkit.googleapis.com/')) { firebase.push(url); return Response.json({ sessionInfo: 'firebase-verification-id' }); }
+    assert.equal(String(url), API);
+    posts.push({ headers: options.headers, form: Object.fromEntries(new URLSearchParams(String(options.body))) });
+    return reply();
+  };
+  installAccountReadFixtures(prisma);
+});
+after(async () => {
+  globalThis.fetch = nativeFetch; nodemailer.createTransport = originalTransport;
+  for (const [key, value] of Object.entries(savedEnv)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  await prisma.$disconnect();
+});
+const request = (extra = {}) => requestLoginOtp({ mobile: '+8801711000001', users: [user], backendSms: true, ...extra });
+
+test('only Bangladeshi mobile numbers qualify', () => {
+  for (const mobile of ['+8801711000001', '+8801311000001', '+8801911000001']) assert.equal(isBangladeshiMobile(mobile), true, mobile);
+  for (const mobile of ['+8801211000001', '+880171100000', '+88017110000012', '+14155550100', '01711000001']) assert.equal(isBangladeshiMobile(mobile), false, mobile);
+});
+
+test('a Bangladeshi mobile gets the BulkSMSBD OTP format over an HTTPS POST, with no reCAPTCHA step', async () => {
+  const response = await request();
+  assert.deepEqual(response, { sent: true, emailed: false, delivery: 'sms', sms_limit_reached: false });
+  assert.equal(posts.length, 1); assert.equal(firebase.length, 0); assert.equal(emails.length, 0);
+  const { form } = posts[0];
+  assert.deepEqual(Object.keys(form).sort(), ['api_key', 'message', 'number', 'senderid', 'type']);
+  assert.equal(form.api_key, 'test-bulksms-key'); assert.equal(form.type, 'text'); assert.equal(form.number, '8801711000001'); assert.equal(form.senderid, '8809617644688');
+  const code = form.message.match(/^Your Fund Nesta OTP is (\d{6})$/)?.[1];
+  assert.ok(code, form.message); assert.equal(otpSmsText(code), form.message);
+  assert.equal(otpRows.length, 1); assert.equal(otpRows[0].mobile, 'sms:+8801711000001');
+  assert.equal(await bcrypt.compare(code, otpRows[0].codeHash), true);
+  assert.equal(JSON.stringify(response).includes(code), false);
+  assert.equal(usage.get('tenant:tenant-a:' + smsDay()), 1); assert.equal(usage.get('provider:bulksmsbd:' + smsDay()), 1);
+});
+
+test('older app builds and non-Bangladeshi numbers keep the Firebase flow', async () => {
+  assert.equal((await request({ backendSms: undefined })).delivery, 'recaptcha');
+  assert.equal((await request({ mobile: '+14155550100' })).delivery, 'recaptcha');
+  delete process.env.BULKSMSBD_API_KEY;
+  assert.equal((await request()).delivery, 'recaptcha');
+  assert.equal(posts.length, 0);
+});
+
+test('a rejected or timed-out send falls back to email and keeps the reserved allowance', async () => {
+  reply = () => Response.json({ response_code: 1007, error_message: 'Balance Insufficient' });
+  const rejected = await request();
+  assert.equal(rejected.delivery, 'email'); assert.equal(emails.length, 1); assert.equal(usage.get('tenant:tenant-a:' + smsDay()), 1);
+  reply = () => { throw Object.assign(new Error('timed out'), { name: 'TimeoutError' }); };
+  assert.equal((await request()).delivery, 'email'); assert.equal(posts.length, 2); assert.equal(emails.length, 2);
+  reply = () => new Response('<html>gateway error</html>', { status: 200 });
+  await assert.rejects(request({ users: [], signup: true }), error => error.statusCode === 503);
+});
+
+test('the two-per-organization daily allowance still applies', async () => {
+  assert.equal((await request()).delivery, 'sms');
+  assert.equal((await request()).delivery, 'sms');
+  const third = await request();
+  assert.equal(third.delivery, 'email'); assert.equal(third.sms_limit_reached, true); assert.equal(posts.length, 2);
+});
+
+test('the platform-wide daily cap protects the SMS balance', async () => {
+  process.env.BULKSMSBD_DAILY_LIMIT = '1';
+  assert.equal((await request()).delivery, 'sms');
+  const capped = await request({ users: [{ ...user, id: 'other', tenantId: 'tenant-b', email: 'other@example.test' }] });
+  assert.equal(capped.delivery, 'email'); assert.equal(capped.sms_limit_reached, false); assert.equal(posts.length, 1);
+});
+
+test('SMS codes are looked up only under their exact sms: key', async () => {
+  assert.equal(smsOtpContact('+880 1711-000001'), 'sms:+8801711000001');
+  const lookups = [];
+  prisma.otpCode.findFirst = async ({ where }) => { lookups.push(where.mobile); return null; };
+  assert.equal(await verifyOtp('sms:+8801711000001', '123456'), false);
+  assert.equal(await verifyOtp('+8801711000001', '123456'), false);
+  assert.equal(lookups[0], 'sms:+8801711000001');
+  assert.ok(Array.isArray(lookups[1].in)); assert.ok(lookups[1].in.every(value => !value.startsWith('sms:')));
+});

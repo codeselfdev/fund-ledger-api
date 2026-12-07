@@ -84,11 +84,17 @@ export async function issueOtp(contact: string, email?: string | null) {
   return { code, emailed };
 }
 
+/** Key for a code delivered by SMS to this mobile (proves the phone, not an account email). */
+export function smsOtpContact(mobile: string) {
+  return `sms:+${mobile.replace(/\D/g, "")}`;
+}
+
 export async function verifyOtp(contact: string, code?: string) {
   if (!code || !/^\d{6}$/.test(code)) return false;
-  // Email challenges use an exact namespaced key, never phone suffix matching.
+  // Email and SMS challenges use an exact namespaced key, never phone suffix matching.
+  const exact = contact.startsWith("email:") || contact.startsWith("sms:");
   const otp = await prisma.otpCode.findFirst({
-    where: { mobile: contact.startsWith("email:") ? contact : { in: mobileLookupValues(contact) },
+    where: { mobile: exact ? contact : { in: mobileLookupValues(contact) },
       consumedAt: null, expiresAt: { gt: new Date() } }, orderBy: { createdAt: "desc" }
   });
   if (!otp || !await bcrypt.compare(code, otp.codeHash)) return false;
