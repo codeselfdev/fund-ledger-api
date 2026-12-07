@@ -92,7 +92,7 @@ before(async () => {
   prisma.user.findUniqueOrThrow = async ({ where }) => { const row = userRow(users.find(u => matches(u, where))); if (!row) throw Error('missing'); return row; };
   prisma.user.findMany = async ({ where, take }) => users.filter(u => matches(u, where)).sort((a, b) => a.id.localeCompare(b.id)).slice(0, take).map(u => { const row = userRow(u); return { id: row.id, name: row.name, email: row.email, tenant: { id: row.tenant.id, name: row.tenant.name, slug: row.tenant.slug }, memberships: row.memberships.map(m => ({ role: m.role, project: { id: m.project.id, name: m.project.name } })) }; });
   prisma.user.updateMany = async () => { mutationCount++; return { count: 1 }; };
-  prisma.projectMembership.findMany = async ({ where }) => memberships.filter(m => matches(m, where)).map(m => ({ ...copy(m), project: copy(projects.find(p => p.id === m.projectId)) }));
+  prisma.projectMembership.findMany = async ({ where }) => memberships.filter(m => matches(m, where)).map(m => { const project = copy(projects.find(p => p.id === m.projectId)); const tenant = tenants.find(t => t.id === project?.tenantId); return { ...copy(m), project: project && { ...project, tenant: tenant && { name: tenant.name } } }; });
   prisma.projectMembership.findFirst = async ({ where }) => copy(memberships.find(m => matches(m, where)) ?? null);
   prisma.project.findFirst = async ({ where }) => copy(projects.find(p => matches(p, where)) ?? null);
   prisma.member.findMany = async () => [];
@@ -232,6 +232,7 @@ test('project discovery and logo reads cannot expose the selected user’s linke
   const listed = await request('/v1/projects', { token: login.token });
   assert.equal(listed.status, 200);
   assert.deepEqual(listed.body.data.map(p => p.project_id).sort(), ['p1', 'p2']);
+  assert.deepEqual([...new Set(listed.body.data.map(p => p.tenant_name))], ['Target organization']);
   assert.equal((await request('/v1/projects/foreign-project/logo', { token: login.token })).status, 403);
   assert.equal((await request('/v1/projects/p1/logo', { token: login.token })).status, 404);
 });

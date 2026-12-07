@@ -91,8 +91,8 @@ export function smsOtpContact(mobile: string) {
 
 export async function verifyOtp(contact: string, code?: string) {
   if (!code || !/^\d{6}$/.test(code)) return false;
-  // Email and SMS challenges use an exact namespaced key, never phone suffix matching.
-  const exact = contact.startsWith("email:") || contact.startsWith("sms:");
+  // Email, SMS and link challenges use an exact namespaced key, never phone suffix matching.
+  const exact = contact.startsWith("email:") || contact.startsWith("sms:") || contact.startsWith("link:");
   const otp = await prisma.otpCode.findFirst({
     where: { mobile: exact ? contact : { in: mobileLookupValues(contact) },
       consumedAt: null, expiresAt: { gt: new Date() } }, orderBy: { createdAt: "desc" }

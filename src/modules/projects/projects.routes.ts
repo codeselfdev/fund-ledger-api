@@ -102,14 +102,15 @@ projectsRouter.get("/", requireRoles("any"), asyncHandler(async (req, res) => {
       isActive: true,
       project: { isActive: true }
     },
-    include: { project: true, member: true, customRole: true },
+    // The organization name lets the app group a person's projects by organization.
+    include: { project: { include: { tenant: { select: { name: true } } } }, member: true, customRole: true },
     orderBy: { createdAt: "asc" }
   });
 
   const choices = summarizeProjectMemberships(memberships).map((access) => {
     const project = memberships.find(row => row.projectId === access.project_id)!.project;
     return {
-      ...access, ...(project.projectType === "billing" ? { billing_menus: billingMenus(access.roles) } : {}), ...(project.projectType === "construction" ? { construction_menus: constructionMenus(access.roles) } : {}), name: project.name, address: project.address, total_shares: project.totalShares,
+      ...access, tenant_name: project.tenant?.name ?? null, ...(project.projectType === "billing" ? { billing_menus: billingMenus(access.roles) } : {}), ...(project.projectType === "construction" ? { construction_menus: constructionMenus(access.roles) } : {}), name: project.name, address: project.address, total_shares: project.totalShares,
       institute_settings: project.projectType === "institute" ? instituteSettings(project.instituteSettings) : undefined,
     portal_settings: normalizePortalSettings(project.portalSettings, project.projectType),
       logo_file_id: project.logoFileId, logo_url: project.logoFileId ? `/v1/projects/${project.id}/logo` : null,
@@ -136,7 +137,8 @@ projectsRouter.post("/owned-organization", requireRoles("any"), validateBody(req
     } });
     await saveSubscription(tx, tenant.id, createOneMonthTrial(), { event: 'trial_started', actorUserId: auth.userId });
     const owner = await tenantAccounts(tx).create({ data: { tenantId: tenant.id, name: actor.name,
-      mobile: actor.mobile, email: actor.email, userId: identity.rootId, deviceId: actor.deviceId } });
+      // The new organization belongs to the signed-in login's own person record.
+      mobile: actor.mobile, email: actor.email, userId: identity.personId, deviceId: actor.deviceId } });
     const createdProject = await tx.project.create({
       data: {
         tenantId: tenant.id,

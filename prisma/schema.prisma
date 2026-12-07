@@ -477,6 +477,11 @@ model User {
   updatedAt DateTime @updatedAt @map("updated_at")
   appGuideRequests AppGuideRequest[]
   tenantMemberships TenantUser[]
+  /// Primary person record when this login has been linked to another login of the same human.
+  linkedToId String? @map("linked_to_id")
+  linkedTo User? @relation("IdentityLinks", fields: [linkedToId], references: [id], onDelete: SetNull)
+  linkedLogins User[] @relation("IdentityLinks")
+  @@index([linkedToId])
   @@map("users")
 }
 

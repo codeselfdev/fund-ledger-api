@@ -1,6 +1,7 @@
 import {subscriptionContext} from "../../core/subscription/subscription.repository.js";
 import { tenantAccounts } from "../../core/identity/tenant-accounts.js";
 import { userProfileRouter } from '../profile/user-profile.routes.js';
+import { identityLinkRouter } from './identity-link.routes.js';
 import { assertSignupMobileAvailable } from "./signup-contact.js";
 import { verifiedSignup } from "./signup-identity.js";
 import { linkedIdentityUsers } from "../../core/security/linked-identity.js";
@@ -30,6 +31,7 @@ import { completeAccountSelection, createAccountSelection } from "./account-sele
 
 const router = Router();
 router.use('/profile', authenticateAccount, userProfileRouter);
+router.use('/link', authenticateAccount, identityLinkRouter);
 
 function isEmailOtpAmbiguous(users: Array<{ id: string; email: string | null }>) {
   return users.length > 1 && new Set(users.map(user => user.email?.trim().toLowerCase() ?? user.id)).size > 1;
