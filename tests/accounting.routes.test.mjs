@@ -64,6 +64,22 @@ test('strict quotation → order → sale → partial/full payment tracks status
  assert.equal((await request(`/accounting/documents/${sale.id}/payments`,payBody(400))).status,201);assert.equal(db.accounts[0].balance,400);assert.equal(db.documents.find(d=>d.id===sale.id).paidAmount,400);
  assert.equal((await request(`/accounting/documents/${sale.id}/payments`,payBody(600))).status,201);const detail=(await request(`/accounting/documents/${sale.id}`)).body.data;assert.equal(detail.payment_status,'paid');assert.equal(detail.remaining,0);assert.equal(detail.payments.length,2);assert.equal(detail.source.id,o.id);assert.equal(db.transactions.reduce((n,t)=>n+t.amount,0),1000);assert.equal(db.accounts[0].balance,1000);assert.equal((await request(`/accounting/documents/${sale.id}/status`,{action:'cancel'})).status,409);
 });
+test('quotations hold up to 500 unpriced external lines, must be priced before conversion, and invoices stay positive',async()=>{
+ assert.throws(()=>calculate([{description:'Price on request',quantity:1,unit_price:0}],0,0));assert.equal(calculate([{description:'Price on request',quantity:1,unit_price:0}],0,0,[],true).total,0);
+ const lines=Array.from({length:500},(_,i)=>({description:`Supplier item ${i+1}`,quantity:1,unit_price:0,source:'external',unit:'pcs',item_code:`EXT-${i+1}`}));
+ const q=await newDoc('quotation',{lines});assert.equal(q.total,0);assert.equal(q.lines.length,500);
+ assert.equal((await request('/accounting/documents',newBody('quotation',{lines:[...lines,lines[0]]}))).status,400);
+ for(const kind of ['order','sale'])assert.equal((await request('/accounting/documents',newBody(kind,{lines:lines.slice(0,2)}))).status,400);
+ await action(q,'send');await action(q,'accept');
+ const convertBody=()=>({kind:'order',document_date:'2026-01-01',request_key:randomUUID()});
+ const blocked=await request(`/accounting/documents/${q.id}/convert`,convertBody());assert.equal(blocked.status,409);assert.match(JSON.stringify(blocked.body),/unit prices/);assert.equal(db.documents.filter(d=>d.sourceId===q.id).length,0);
+ const revision=(await request(`/accounting/documents/${q.id}`)).body.data.revision;
+ const {kind,request_key,...edit}=newBody('quotation',{expected_revision:revision,lines:[{...lines[0],unit_price:1500},...lines.slice(1)]});
+ const priced=await request(`/accounting/documents/${q.id}`,edit,'accountant','PATCH');assert.equal(priced.status,200,JSON.stringify(priced.body));assert.equal(priced.body.data.total,1500);
+ await action(q,'accept');const order=await convert(q,'order');assert.equal(order.total,1500);assert.equal(order.lines.length,500);
+ const sale=await newDoc('sale',{lines:lines.slice(0,150).map(line=>({...line,unit_price:100}))});
+ const linked=await request(`/accounting/documents/${sale.id}/source-items`,{expected_revision:sale.revision,mappings:[{line:120,item_id:'i'}]});assert.equal(linked.status,200,JSON.stringify(linked.body));assert.equal(linked.body.data.lines[120].item_id,'i');
+});
 test('flexible businesses can create direct orders/sales or skip quotation → sale',async()=>{await newDoc('order');await newDoc('sale');const q=await newDoc('quotation');await action(q,'send');await action(q,'accept');const sale=await convert(q,'sale');assert.equal(sale.sourceId,q.id);});
 test('disabling quotations and orders allows direct sales even in strict mode',async()=>{await request('/accounting/workflow',{quotations:false,orders:false,allow_skip:false},'admin','PUT');await newDoc();assert.equal((await request('/accounting/documents',newBody('quotation'))).status,400);assert.equal((await request('/accounting/documents',newBody('order'))).status,400);});
 test('old documents retain their workflow after settings change',async()=>{const q=await newDoc('quotation');await action(q,'send');await action(q,'accept');await request('/accounting/workflow',{quotations:false,orders:false,allow_skip:false},'admin','PUT');assert.equal((await convert(q,'order')).kind,'order');});
