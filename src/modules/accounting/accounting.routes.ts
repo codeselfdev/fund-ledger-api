@@ -19,7 +19,7 @@ import { created, ok } from '../../core/http/response.js';
 import { requireProject, requireRoles } from '../../core/security/auth.middleware.js';
 import { requireProjectContext } from '../../core/security/auth.context.js';
 import { validateBody, validateQuery } from '../../core/validation/validate.js';
-import { allowDirect, calculate, chargesSchema, conversion, dateSchema, documentSchema, kindSchema, nextStatus, pastDateSchema, paymentStatus, workflow, workflowSchema, type Kind } from './workflow.js';
+import { MAX_DOCUMENT_LINES, requirePricedForConversion, allowDirect, calculate, chargesSchema, conversion, dateSchema, documentSchema, kindSchema, nextStatus, pastDateSchema, paymentStatus, workflow, workflowSchema, type Kind } from './workflow.js';
 import { financialTransaction } from './transaction.js';
 import { buildAccountingDashboard } from './dashboard.js';
 const router = Router();
@@ -139,6 +139,7 @@ router.post('/documents/preview', write, validateBody(documentSchema.omit({ requ
       if (!source) throw notFound('Source document not found');
       if (b.expected_revision === undefined || b.expected_revision !== source.revision || source.next) throw conflict('The source document changed. Review a fresh draft before previewing.');
       conversion(kindSchema.parse(source.kind), source.status, b.kind, workflow(source.workflow));
+      requirePricedForConversion(source);
       if (b.due_date && b.due_date < b.document_date) throw badRequest('Due date must be on or after document date');
       const tenant = await tx.tenant.findFirstOrThrow({ where: { id: auth.tenantId } });
       return buildProfessionalDocument({ ...source, kind: b.kind, number: 'PREVIEW - number assigned on save', status: 'draft', revision: 0, documentDate: b.document_date, dueDate: b.due_date ?? null }, tenant.currency, tenant.name, await documentLogo(tx, auth, source.presentationSnapshot));
@@ -154,7 +155,7 @@ router.post('/documents/preview', write, validateBody(documentSchema.omit({ requ
     const presentation = await documentPresentation(tx, auth, b.presentation, old?.presentationSnapshot);
     const charges = b.additional_charges ?? (old ? chargesSchema.parse(old.additionalCharges ?? []) : []);
     const tax = await documentTax(tx, auth, b.kind === 'quotation' ? 'quotation' : 'sale', b.lines.map(l => Math.round(l.quantity * l.unit_price)), b.discount, b.tax_selection, b.tax, old?.taxSnapshot ?? (old ? { legacy: true, tax: old.tax } : undefined), charges);
-    const totals = calculate(b.lines, b.discount, b.tax, charges), tenant = await tx.tenant.findFirstOrThrow({ where: { id: auth.tenantId } });
+    const totals = calculate(b.lines, b.discount, b.tax, charges, b.kind === 'quotation'), tenant = await tx.tenant.findFirstOrThrow({ where: { id: auth.tenantId } });
     if (b.expected_total !== undefined && b.expected_total !== (tax?.payable ?? totals.total)) throw conflict('The calculated total changed. Review the document again.');
     const detailedLines = await snapshotItemDetails(tx, auth, totals.lines, presentation.itemDetails, old ?? undefined, presentation.includeItemDescription);
     return buildProfessionalDocument({ ...totals, lines: detailedLines, additionalCharges: charges, kind: b.kind, number: old?.number ?? 'PREVIEW - number assigned on save', status: old?.status ?? 'draft', revision: old?.revision ?? 0, customerSnapshot: customer, quotationPersonSnapshot: person.quotationPersonSnapshot, presentationSnapshot: presentation, documentDate: b.document_date, dueDate: b.due_date, discount: b.discount, tax: tax?.tax ?? b.tax, taxSnapshot: tax, subtotal: tax ? tax.subtotal + b.discount : totals.subtotal, total: tax?.payable ?? totals.total, note: b.note }, tenant.currency, tenant.name, await documentLogo(tx, auth, presentation));
@@ -163,7 +164,7 @@ router.post('/documents/preview', write, validateBody(documentSchema.omit({ requ
   return ok(res, { html: result.html, base64: result.pdf.toString('base64'), pages: result.pages });
 }));
 router.post('/documents/:id/source-items', write, asyncHandler(async (req, res) => {
-  const auth = requireProjectContext(req), body = z.object({ expected_revision: z.number().int().nonnegative(), mappings: z.array(z.object({ line: z.number().int().min(0).max(99), item_id: z.string().min(1) }).strict()).min(1).max(100) }).strict().parse(req.body);
+  const auth = requireProjectContext(req), body = z.object({ expected_revision: z.number().int().nonnegative(), mappings: z.array(z.object({ line: z.number().int().min(0).max(MAX_DOCUMENT_LINES - 1), item_id: z.string().min(1) }).strict()).min(1).max(MAX_DOCUMENT_LINES) }).strict().parse(req.body);
   if (new Set(body.mappings.map(m => m.line)).size !== body.mappings.length) throw badRequest('Choose each line once');
   const result = await financialTransaction(async tx => {
     const d = await tx.businessDocument.findFirst({ where: { id: req.params.id, ...scoped(auth) } });
@@ -204,7 +205,7 @@ router.post('/documents', write, validateBody(documentSchema), asyncHandler(asyn
         await lockSetup(tx, auth);
         const charges = b.additional_charges ?? [];
         const taxSnapshot = await documentTax(tx, auth, b.kind === 'order' ? 'sale' : b.kind, b.lines.map(l => Math.round(l.quantity * l.unit_price)), b.discount, b.tax_selection, b.tax, undefined, charges);
-        const legacy = calculate(b.lines, b.discount, b.tax, charges);
+        const legacy = calculate(b.lines, b.discount, b.tax, charges, b.kind === 'quotation');
         const totals = taxSnapshot ? { ...legacy, subtotal: taxSnapshot.subtotal + b.discount, total: taxSnapshot.payable } : legacy;
         if (b.expected_total !== undefined && b.expected_total !== totals.total) throw conflict('The calculated total changed. Review the document again.');
         if (b.due_date && b.due_date < b.document_date)
@@ -242,7 +243,7 @@ router.patch('/documents/:id', write, validateBody(editSchema), asyncHandler(asy
         await lockSetup(tx, auth);
         const charges = b.additional_charges ?? chargesSchema.parse(old.additionalCharges ?? []);
         const taxSnapshot = await documentTax(tx, auth, old.kind === 'quotation' ? 'quotation' : 'sale', b.lines.map(l => Math.round(l.quantity * l.unit_price)), b.discount, b.tax_selection, b.tax, old.taxSnapshot ?? { legacy: true, tax: old.tax }, charges);
-        const legacy = calculate(b.lines, b.discount, b.tax, charges);
+        const legacy = calculate(b.lines, b.discount, b.tax, charges, old.kind === 'quotation');
         const totals = taxSnapshot ? { ...legacy, subtotal: taxSnapshot.subtotal + b.discount, total: taxSnapshot.payable } : legacy;
         if (b.expected_total !== undefined && b.expected_total !== totals.total) throw conflict('The calculated total changed. Review the document again.');
         const detailedLines = await snapshotItemDetails(tx, auth, totals.lines, presentation.itemDetails, old, presentation.includeItemDescription);
@@ -293,6 +294,7 @@ router.post('/documents/:id/convert', write, validateBody(convertSchema), asyncH
         if (source.next)
             throw conflict('This document has already been converted');
         conversion(kindSchema.parse(source.kind), source.status, b.kind, workflow(source.workflow));
+        requirePricedForConversion(source);
         if (b.due_date && b.due_date < b.document_date)
             throw badRequest('Due date must be on or after document date');
         const d = await tx.businessDocument.create({ data: { ...scoped(auth), stockLocationId: source.stockLocationId, presentationSnapshot: source.presentationSnapshot ? json(source.presentationSnapshot) : Prisma.DbNull, referrerId: source.referrerId, referrerSnapshot: source.referrerSnapshot ? json(source.referrerSnapshot) : Prisma.DbNull, quotationPersonId: source.quotationPersonId, quotationPersonSnapshot: source.quotationPersonSnapshot ? json(source.quotationPersonSnapshot) : Prisma.DbNull, customerId: source.customerId, customerSnapshot: json(source.customerSnapshot), kind: b.kind, number: await nextDocumentNumber(tx, auth, b.kind, b.document_date), status: 'draft', lines: json(source.lines), additionalCharges: json(source.additionalCharges ?? []), subtotal: source.subtotal, discount: source.discount, tax: source.tax, taxSnapshot: source.taxSnapshot ? json(source.taxSnapshot) : Prisma.DbNull, total: source.total, documentDate: atDate(b.document_date), dueDate: b.due_date ? atDate(b.due_date) : null, note: source.note, workflow: json(source.workflow), events: [event('draft', auth.userId)], sourceId: source.id, requestKey: b.request_key, createdById: auth.userId } });

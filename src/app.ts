@@ -25,6 +25,8 @@ export function createApp() {
   app.use("/v1/members/import-fund", express.json({ limit: "8mb" }));
   app.use("/v1/business-setup/imports", express.json({ limit: "8mb" }));
   app.use("/v1/payroll/employees/import", express.json({ limit: "8mb" }));
+  // Quotations, orders and invoices can hold up to 500 lines with long descriptions.
+  app.use("/v1/accounting/documents", express.json({ limit: "4mb" }));
   app.use(express.json({ limit: "1mb" }));
   app.use(express.urlencoded({ extended: true }));
   app.use(morgan(isProduction ? "combined" : "dev"));
