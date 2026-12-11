@@ -18,7 +18,7 @@ export async function planImport(db: Prisma.TransactionClient, auth: Scope, body
   if (schema.revision !== body.revision) throw conflict('Fields changed. Match columns again.');
   const targets = body.columns.filter(c => c.target !== 'skip').map(c => c.target);
   if (new Set(targets).size !== targets.length) throw badRequest('Map each destination only once');
-  if (!targets.includes('name')) throw badRequest('Map a Name column before importing');
+  if (!targets.includes('name')) throw badRequest('Map a Name column before importing: tap the column that holds the names and choose Name');
   if (body.rows.some(r => r.length > body.columns.length)) throw badRequest('A row has more cells than headers');
   const newFields: FieldDefinition[] = [];
   for (const [i, c] of body.columns.entries()) {
@@ -33,7 +33,7 @@ export async function planImport(db: Prisma.TransactionClient, auth: Scope, body
   }
   if (schema.fields.filter(f => !f.archived).length + newFields.length > 100) throw badRequest('At most 100 active fields per entity');
   const fields = [...schema.fields, ...newFields];
-  const issues: ImportPreview['issues'] = [], seen = new Set<string>(), seenNames = new Set<string>();
+  const issues: ImportPreview['issues'] = [], notices: ImportPreview['issues'] = [], seen = new Map<string, number>(), seenNames = new Set<string>();
   const naturalKey = body.entity === 'item' ? 'sku' : body.entity === 'customer' ? 'mobile' : 'phone';
   const keyColumn = body.columns.findIndex(c => c.target === naturalKey);
   const normalize = (v: string) => body.entity === 'item' ? v.trim() : businessPhoneIdentity(v);
@@ -45,18 +45,25 @@ export async function planImport(db: Prisma.TransactionClient, auth: Scope, body
   const rows: { builtins: Record<string, unknown>; attributes: Record<string, unknown>; existingId?: string; skip: boolean }[] = [];
   let added = 0, updated = 0, skipped = 0;
   for (const [index, cells] of body.rows.entries()) {
+    const rowNumber = body.rowNumbers?.[index] ?? index + 2;
+    // Supplier price lists repeat an item under several product groups. The same SKU is the same item: keep the first row, skip the rest and say so.
+    const repeatedSku = body.entity === 'item' && keyColumn >= 0 ? normalize(cells[keyColumn] ?? '') : '';
+    if (repeatedSku && seen.has(repeatedSku)) {
+      notices.push({ row: rowNumber, column: body.columns[keyColumn].header, message: `Same SKU as row ${seen.get(repeatedSku)}; only the first row is imported` });
+      skipped++; rows.push({ builtins: {}, attributes: {}, skip: true }); continue;
+    }
     const builtins: Record<string, unknown> = {}, attributes: Record<string, unknown> = {};
     for (const [i, column] of body.columns.entries()) {
       if (column.target === 'skip') continue;
       const builtin = BUILTINS[body.entity].find(b => b.key === column.target), field = fields.find(f => f.key === column.target)!;
-      try { const value = attributeValue(builtin?.type ?? field.type, cells[i], builtin ? [] : field.options); if (builtin) builtins[builtin.key] = value; else attributes[field.key] = value; }
+      try { let value = attributeValue(builtin?.type ?? field.type, cells[i], builtin ? [] : field.options); if (builtin?.key === 'name' && typeof value === 'string') value = value.replace(/\s+/g, ' '); if (builtin) builtins[builtin.key] = value; else attributes[field.key] = value; }
       catch (e) { issues.push({ row: body.rowNumbers?.[index] ?? index + 2, column: column.header, message: (e as Error).message }); }
     }
     let existingId: string | undefined;
     const keyValue = normalize(String(builtins[naturalKey] ?? ''));
     if (keyValue) {
       if (seen.has(keyValue)) issues.push({ row: body.rowNumbers?.[index] ?? index + 2, column: naturalKey, message: 'Duplicate identity in this file' });
-      seen.add(keyValue);
+      if (!seen.has(keyValue)) seen.set(keyValue, rowNumber);
       const identities = byKey.get(keyValue) ?? [];
       if (identities.length > 1) issues.push({ row: body.rowNumbers?.[index] ?? index + 2, column: naturalKey, message: 'Several saved records have this identity; resolve them first' });
       existingId = identities[0]?.id;
@@ -75,7 +82,7 @@ export async function planImport(db: Prisma.TransactionClient, auth: Scope, body
     if (skip) skipped++; else if (existingId) updated++; else added++;
     rows.push({ builtins, attributes, existingId, skip });
   }
-  return { rows, newFields, fields, summary: { total: body.rows.length, added, updated, skipped, newFields: newFields.map(f => ({ label: f.label, type: f.type })), issues: issues.slice(0, 200), sample: rows.slice(0, 5).map(r => ({ ...r.builtins, ...r.attributes })), sampleRowNumbers: rows.slice(0, 5).map((_, i) => body.rowNumbers?.[i] ?? i + 2) } };
+  return { rows, newFields, fields, summary: { total: body.rows.length, added, updated, skipped, newFields: newFields.map(f => ({ label: f.label, type: f.type })), issues: issues.slice(0, 200), notices: notices.slice(0, 200), sample: rows.slice(0, 5).map(r => ({ ...r.builtins, ...r.attributes })), sampleRowNumbers: rows.slice(0, 5).map((_, i) => body.rowNumbers?.[i] ?? i + 2) } };
 }
 export async function commitImport(db: Prisma.TransactionClient, auth: Scope & { userId: string }, id: string): Promise<ImportResult> {
   await lockSetup(db, auth);
