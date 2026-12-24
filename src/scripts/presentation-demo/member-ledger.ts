@@ -65,7 +65,7 @@ export function buildMemberLedger(ctx: DemoContext, o: LedgerOptions) {
   const pay = (m: number, i: number | null, amount: number, day: string, state: DepositStatus = "confirmed", rejectReason?: string) => {
     const member = ROSTER[m]!, record = members[m]!, due = i === null ? null : dues[m]![i]!, n = ++serial;
     const wallet = amount <= o.walletLimit && n % 3 === 0;
-    const method: PaymentMethod = rejectReason ? "cheque" : wallet ? (n % 2 ? "bkash" : "nagad") : m === 0 ? (i === 2 ? "bank" : "cheque") : (["cheque", "bank", "cheque", "cash", "cheque", "bank"] as const)[(m + (i ?? 5)) % 6]!;
+    const method: PaymentMethod = rejectReason ? "cheque" : wallet ? (n % 2 ? "bkash" : "nagad") : m === 0 ? (i === 2 ? "bank" : "cheque") : (["cheque", "bank", "cheque", "bank", "cheque", "bank", "cheque", "bank", "cheque", "cash", "cheque", "bank"] as const)[(m + (i ?? 5)) % 12]!;
     const at = ctx.at(day, `${10 + n % 7}:${String((n * 13) % 60).padStart(2, "0")}`), shown = iso(new Date(+at + 6 * 3_600_000));
     const accountId = method === "cash" ? o.cashId : o.bankId, submitter = m === 0 ? people.demoMember : people.accountant;
     const chequeNo = String(4_501_000 + n * 37), txn = `${method === "bank" ? "TRF" : method === "cash" ? "CASH" : method.toUpperCase()}-DEMO-${String(n).padStart(5, "0")}`;
@@ -188,14 +188,28 @@ export function recordIncome(ctx: DemoContext, i: { source: string; description:
   return movementId;
 }
 
-/** Notices, an upcoming meeting and an open vote. */
-export function community(ctx: DemoContext, c: { notices: Array<[title: string, body: string]>; meeting: [title: string, agenda: string, place: string]; poll: [title: string, description: string, ...options: string[]] }) {
+export type Meeting = [title: string, agenda: string, place: string, daysFromToday: number, time?: string];
+type Community = { notices: Array<[title: string, body: string]>; events: Meeting[]; poll?: [title: string, description: string, ...options: string[]] };
+/** Notices, past and upcoming events, and an open vote. */
+export function community(ctx: DemoContext, c: Community) {
   const { rows, scope, people, today } = ctx;
-  c.notices.forEach(([title, body], i) => rows.add("projectNotice", { ...scope, title, body, expiresAt: endOfDay(addDays(today, 30 + i * 10)), createdById: people.owner, createdAt: ctx.at(addDays(today, -3 - i * 9)) }));
-  rows.add("projectEvent", { ...scope, title: c.meeting[0], agenda: c.meeting[1], place: c.meeting[2], startsAt: new Date(`${addDays(today, 10)}T17:00:00+06:00`), createdById: people.owner, createdAt: ctx.at(addDays(today, -2)) });
-  const [title, description, ...options] = c.poll;
-  const poll = rows.add("poll", { ...scope, title, description, expiresAt: endOfDay(addDays(today, 7)), createdById: people.owner, createdAt: ctx.at(addDays(today, -4)) });
+  c.notices.forEach(([title, body], i) => rows.add("projectNotice", { ...scope, title, body, expiresAt: endOfDay(addDays(today, 30 + i * 10)), createdById: people.owner, createdAt: ctx.at(addDays(today, -1 - i * 6)) }));
+  for (const [title, agenda, place, days, time = "17:00"] of c.events) {
+    // Reminders count as sent, so running demos never push to the phones of people signed in to them.
+    const startsAt = new Date(`${addDays(today, days)}T${time}:00+06:00`), sent = { reminderOneHourSentAt: ctx.now, reminderTenMinSentAt: ctx.now };
+    rows.add("projectEvent", { ...scope, title, agenda, place, startsAt, ...sent, createdById: people.owner, createdAt: ctx.at(addDays(today, Math.min(days, 0) - 5)) });
+  }
+  if (!c.poll) return;
+  const [title, description, ...options] = c.poll, expiresAt = endOfDay(addDays(today, 7));
+  // The vote reminder job runs every two hours from lastReminderAt; the closing time keeps it quiet.
+  const poll = rows.add("poll", { ...scope, title, description, expiresAt, lastReminderAt: expiresAt, createdById: people.owner, createdAt: ctx.at(addDays(today, -4)) });
   const saved = options.map((label, position) => rows.add("pollOption", { ...scope, pollId: poll.id, label, position }));
   [people.owner, people.accountant, people.approver].forEach((userId, i) => rows.add("pollVote", { ...scope, pollId: poll.id, optionId: saved[i === 2 ? 1 : 0]!.id, userId, createdAt: ctx.at(addDays(today, -3)) }));
 }
 const endOfDay = (day: string) => new Date(`${day}T23:59:00+06:00`);
+
+/** Money moved between two accounts of the project, for example cash taken to the bank. */
+export function recordTransfer(ctx: DemoContext, t: { from: string; to: string; amount: number; day: string; note: string }) {
+  const by = ctx.people.accountant, at = ctx.at(t.day, "16:30"), transfer = ctx.rows.add("transfer", { ...ctx.scope, fromAccountId: t.from, toAccountId: t.to, amount: t.amount, note: t.note, createdById: by, createdAt: at });
+  for (const transferIn of [false, true]) ctx.move({ accountId: transferIn ? t.to : t.from, direction: "transfer", transferIn, amount: t.amount, at, referenceType: "transfer", referenceId: transfer.id, description: t.note, by });
+}

@@ -27,7 +27,7 @@ export type Row<M extends Model> = Exclude<CreateData<M>, readonly unknown[]>;
 /** Parents before children, so foreign keys always resolve. */
 const WRITE_ORDER = [
   "account", "upload", "vendor", "expenseCategoryDef", "incomeCategory", "customer", "inventoryLocation", "inventoryItem", "member", "projectMembership",
-  "schedule", "due", "duePenaltyEntry", "deposit", "depositAllocation", "receipt", "expense", "accountTransaction",
+  "transfer", "schedule", "due", "duePenaltyEntry", "deposit", "depositAllocation", "receipt", "expense", "accountTransaction",
   "memberCallLog", "paymentCommitment", "memberRecognition", "projectNotice", "projectEvent", "poll", "pollOption", "pollVote",
   "landStage", "landShareSale", "landLink", "landDocument",
   "constructionPhase", "constructionCostHead", "constructionBoq", "constructionCostAllocation", "constructionContractor", "constructionContract", "constructionRunningBill",
@@ -65,6 +65,8 @@ export type People = { owner: string; accountant: string; approver: string; demo
 export type DemoFile = { storageKey: string; buffer: Buffer; contentType: string };
 export type Movement = {
   accountId: string; direction: TransactionDirection; amount: number; at: Date; referenceType: string; referenceId: string; description: string; by: string;
+  /** Both sides of a transfer are stored as "transfer"; this marks the receiving account. */
+  transferIn?: boolean;
   id?: string; occurredOn?: Date; incomeSource?: string; incomeCategoryId?: string;
 };
 
@@ -85,9 +87,9 @@ export class DemoContext {
   move(input: Movement) { this.movements.push(input); }
   /** Orders the cash book by time, works out running balances and refuses an overdrawn account. */
   settleAccounts() {
-    const balances = new Map<string, number>();
-    for (const m of [...this.movements].sort((a, b) => +a.at - +b.at || (a.direction === "money_in" ? -1 : 1) - (b.direction === "money_in" ? -1 : 1))) {
-      const next = (balances.get(m.accountId) ?? 0) + (m.direction === "money_in" ? m.amount : -m.amount);
+    const balances = new Map<string, number>(), incoming = (m: Movement) => m.direction === "money_in" || Boolean(m.transferIn);
+    for (const m of [...this.movements].sort((a, b) => +a.at - +b.at || Number(incoming(b)) - Number(incoming(a)))) {
+      const next = (balances.get(m.accountId) ?? 0) + (incoming(m) ? m.amount : -m.amount);
       if (next < 0) throw new Error(`Demo cash book is overdrawn by ${-next} at "${m.description}" on ${iso(m.at)}`);
       balances.set(m.accountId, next);
       this.rows.add("accountTransaction", { ...this.scope, ...(m.id ? { id: m.id } : {}), accountId: m.accountId, direction: m.direction, amount: m.amount, balanceAfter: next, referenceType: m.referenceType, referenceId: m.referenceId, description: m.description, createdById: m.by, occurredOn: m.occurredOn, incomeSource: m.incomeSource, incomeCategoryId: m.incomeCategoryId, createdAt: m.at });

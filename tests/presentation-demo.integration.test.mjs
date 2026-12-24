@@ -36,6 +36,18 @@ test('member-funded projects show 36 members, six installments and every payment
   }
 });
 
+test('every project has accounts, expenses, notices and events, and no reminder will be pushed', () => {
+  const now = new Date('2026-12-24T12:00:00Z');
+  for (const spec of PROJECTS) {
+    const { rows } = buildProject(spec, 'tenant', 'project', team, now).ctx, events = rows.list('projectEvent');
+    assert.ok(rows.list('account').some(a => a.type === 'bank' && a.balance > 0) && rows.list('account').some(a => a.type === 'cash' && a.balance > 0), spec.type);
+    assert.ok(rows.list('expense').length >= 15 && rows.list('expense').some(e => e.status === 'pending'), spec.type);
+    assert.ok(rows.list('projectNotice').length >= 2 && events.some(e => e.startsAt > now) && events.some(e => e.startsAt < now), spec.type);
+    assert.ok(events.every(e => e.reminderOneHourSentAt && e.reminderTenMinSentAt)); assert.ok(rows.list('poll').every(p => +p.lastReminderAt >= +p.expiresAt));
+    for (const t of rows.list('transfer')) assert.equal(rows.list('accountTransaction').filter(m => m.referenceId === t.id).length, 2);
+  }
+});
+
 test('arguments are checked and amounts are written in taka words', () => {
   assert.throws(() => parseArgs([]), /two email addresses/);
   assert.throws(() => parseArgs(['--owner-email=a@b.co', '--member-email=A@b.co']), /different/);

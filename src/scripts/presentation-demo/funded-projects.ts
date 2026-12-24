@@ -1,6 +1,6 @@
 /** The three member-funded projects: a community building fund, a construction site and a land purchase. */
 import { addDays, addMonths, date, json, keys, weekday, type DemoContext } from "./core.js";
-import { buildMemberLedger, community, recordExpense, recordIncome } from "./member-ledger.js";
+import { buildMemberLedger, community, recordExpense, recordIncome, recordTransfer } from "./member-ledger.js";
 import { DEFAULT_LAND_STAGES } from "../../modules/land/land.policy.js";
 import { drawSlip } from "./slips.js";
 
@@ -24,14 +24,20 @@ export function fundShares(ctx: DemoContext) {
     recordExpense(ctx, { title: "Site guard and caretaker wages", amount: 46_000, day: after(i, 18), vendor: "Site staff", category: "Site running cost", kind: "services", accountId: cash });
     recordExpense(ctx, { title: "Electricity, water and site office", amount: 18_500 + i * 1_250, day: after(i, 19), vendor: "Utility bills", category: "Site running cost", kind: "services", accountId: cash });
   }
+  for (let i = 0; i < 5; i++) recordTransfer(ctx, { from: cash, to: bank, amount: 400_000, day: after(i, 21), note: "Cash deposited to bank" });
+  recordTransfer(ctx, { from: bank, to: ctx.account("Reserve fund, fixed deposit", "bank").id, amount: 3_000_000, day: after(4, 20), note: "Reserve placed in fixed deposit" });
   recordExpense(ctx, { title: "Lift booking money, 8 passenger", amount: 1_200_000, day: addDays(ctx.today, -3), vendor: "Skyline Elevators (demo)", category: "Lift and generator", kind: "services", accountId: bank, status: "approved" });
   recordExpense(ctx, { title: "PVC conduit and wiring, floors 1 to 3", amount: 485_000, day: addDays(ctx.today, -1), vendor: "Alo Electric Store", category: "Electrical", kind: "materials", accountId: bank, status: "pending" });
   recordExpense(ctx, { title: "Plumbing pipes and fittings", amount: 362_000, day: ctx.today, vendor: "Jolchobi Sanitary", category: "Plumbing", kind: "materials", accountId: bank, status: "pending" });
   for (const i of [2, 4]) recordIncome(ctx, { source: "Bank profit", description: "Profit on project account", amount: i === 2 ? 64_300 : 71_850, day: after(i, 10), accountId: bank });
   recordIncome(ctx, { source: "Scrap sale", description: "Rod offcuts and empty cement bags", amount: 38_500, day: after(4, 15), accountId: cash });
   community(ctx, {
-    notices: [["6th installment is open", "Please pay the 6th installment before the due date. Cheques go to Shapla Heights Project Account."], ["6th floor slab completed", "The 6th floor slab was cast on schedule. Curing continues for 21 days."]],
-    meeting: ["Quarterly owners' meeting", "Progress report, accounts for the quarter, lift selection and any other business", "Site office, Shapla Heights"],
+    notices: [["6th installment is open", "Please pay the 6th installment before the due date. Cheques go to Shapla Heights Project Account."], ["Audit papers are ready", "Accounts for the last quarter are ready. Any owner can see the vouchers at the site office."], ["6th floor slab completed", "The 6th floor slab was cast on schedule. Curing continues for 21 days."]],
+    events: [
+      ["Quarterly owners' meeting", "Progress report, accounts for the quarter, lift selection and any other business", "Site office, Shapla Heights", 10],
+      ["Site visit: brickwork and roof", "Walk through the 4th to 6th floor with the engineer", "Shapla Heights site", 4, "10:00"],
+      ["6th floor slab casting day", "Casting supervised by the building committee", "Shapla Heights site", -21, "08:00"],
+    ],
     poll: ["Which lift should we install?", "One vote per member. The committee will follow the majority.", "8 passenger, Korea", "8 passenger, Italy", "10 passenger, China"],
   });
   return { totalShares: 42 };
@@ -59,6 +65,13 @@ export function construction(ctx: DemoContext) {
   for (const [title, h, amount, i, days, vendor] of costs) {
     const expense = recordExpense(ctx, { title, amount, day: after(i, days), vendor, category: heads[h]!.name, kind: "construction", accountId: bank });
     rows.add("constructionCostAllocation", { ...scope, expenseId: expense.id, costHeadId: heads[h]!.id, amount, ...keys({ title }), createdById: people.accountant });
+  }
+  for (let i = 0; i < 5; i++) {
+    for (const [title, amount, days] of [["Site guard and store keeper", 38_000, 17], ["Water, electricity and generator fuel", 24_500 + i * 1_500, 18], ["Safety gear and small tools", 11_800 + i * 900, 19]] as const) {
+      const expense = recordExpense(ctx, { title, amount, day: after(i, days), vendor: "Site running cost", category: "Site running cost", kind: "services", accountId: cash });
+      rows.add("constructionCostAllocation", { ...scope, expenseId: expense.id, costHeadId: heads[i < 2 ? 0 : 1]!.id, amount, ...keys({ title, i }), createdById: people.accountant });
+    }
+    recordTransfer(ctx, { from: cash, to: bank, amount: 300_000, day: after(i, 21), note: "Site cash deposited to bank" });
   }
   const contracts = ([
     ["Rahman Builders", "RCC frame", 18_000_000, 1, [[2_750_000, 1, 0], [3_600_000, 2, 0], [2_700_000, 3, 0], [3_350_000, 4, 850_000]]],
@@ -112,7 +125,8 @@ export function construction(ctx: DemoContext) {
   const small = ([["Truck rent, sand", 3_500], ["Mixer machine fuel", 1_800], ["Tea and snacks for crew", 900]] as const).map(([title, amount]) => recordExpense(ctx, { title, amount, day: today, vendor: "Site staff", category: "Site running cost", kind: "construction", accountId: cash, status: "pending" }).id);
   rows.add("constructionSiteLog", { ...scope, workDate: date(today), status: "draft", createdById: people.accountant, content: json({ labor: crew.map(([role, workers, rate]) => ({ role, workers, rate, cost_head_id: heads[1]!.id })), materials: [{ item_id: materials[0]!.item.id, boq_id: materials[0]!.boq.id, quantity: 42 }, { item_id: materials[2]!.item.id, boq_id: materials[2]!.boq.id, quantity: 650 }], expense_ids: small, photo_ids: [], note: "7th floor slab casting and level 5 brickwork" }) });
   community(ctx, {
-    notices: [["7th floor casting this week", "Please keep children away from the site during casting hours."]], meeting: ["Site visit with the engineer", "Walk the 5th to 7th floor, check brickwork quality and approve tile samples", "Sunrise Heights, gate 1"],
+    notices: [["7th floor casting this week", "Please keep children away from the site during casting hours."], ["6th installment is open", "The 6th installment covers finishing work. Please pay before the due date."], ["Visitors need a helmet", "Collect a safety helmet at the gate before entering the site."]],
+    events: [["Site visit with the engineer", "Walk the 5th to 7th floor, check brickwork quality and approve tile samples", "Sunrise Heights, gate 1", 6, "10:00"], ["Members' progress meeting", "Work progress, cost against budget and finishing schedule", "Site office", 13], ["Safety training for workers", "Working at height, helmets and first aid", "Sunrise Heights site", -9, "09:00"]],
     poll: ["Tile colour for the common areas", "Samples are on display at the site office.", "Off-white", "Light grey"],
   });
   return { totalShares: 42, stockManagementEnabled: true, constructionSettings: { building: "Sunrise Heights", site: "Bashundhara R/A, Dhaka (demo)", start_date: begin, end_date: addMonths(begin, 21), financial_target: 58_000_000, total_shares: 42, note: "Fictional project for demonstration." } };
@@ -141,6 +155,10 @@ export function landDevelopment(ctx: DemoContext) {
     const e = recordExpense(ctx, { title, amount, day: after(i, days), vendor, category: price ? "Land price" : "Land development", kind: price ? "services" : "professional", accountId: bank });
     rows.add("landLink", { ...scope, entryType: "expense", entryId: e.id, stageId: stages[stage]!.id, purpose: price ? "land_price" : "general", createdById: people.accountant });
   }
+  for (let i = 0; i < 5; i++) {
+    recordExpense(ctx, { title: "Land caretaker wages", amount: 14_000, day: after(i, 18), vendor: "Site staff", category: "Running cost", kind: "services", accountId: cash });
+    recordExpense(ctx, { title: "Office rent and utilities", amount: 12_500, day: after(i, 19), vendor: "Office landlord", category: "Running cost", kind: "services", accountId: cash });
+  }
   const pending = recordExpense(ctx, { title: "Plan approval application fee", amount: 145_000, day: addDays(today, -1), vendor: "Approval authority (demo)", category: "Land development", kind: "services", accountId: bank, status: "pending" });
   rows.add("landLink", { ...scope, entryType: "expense", entryId: pending.id, stageId: stages[6]!.id, purpose: "general", createdById: people.accountant });
   ([["Shamsul Alam Traders", 3, [600_000, 400_000]], ["Nadia Rahman", 1, [450_000]], ["Green Valley Mart", 2, [300_000]], ["Omar Faruk", 1, [200_000, 100_000]], ["Rupali Fashion House", 2, []]] as Array<[string, number, number[]]>).forEach(([buyerName, shares, payments], n) => {
@@ -156,7 +174,8 @@ export function landDevelopment(ctx: DemoContext) {
     rows.add("landDocument", { ...scope, fileId, title, category, stageId: stages[stage]!.id, documentDate: date(day), note: "Placeholder for demonstration", uploadedById: people.accountant, createdAt: ctx.at(day) });
   }
   community(ctx, {
-    notices: [["Land registration date", "Registration is planned for next month. Please send your ID copy to the office."]], meeting: ["Members' meeting on the concept plan", "Final concept plan, share sale progress and the balance to the seller", "Community hall, Mohammadpur"],
+    notices: [["Land registration date", "Registration is planned for next month. Please send your ID copy to the office."], ["Market floor shares are on sale", "Nine shares are sold already. Members can refer buyers to the office."], ["Boundary wall completed", "The first part of the boundary wall is finished."]],
+    events: [["Members' meeting on the concept plan", "Final concept plan, share sale progress and the balance to the seller", "Community hall, Mohammadpur", 9], ["Land visit for new share buyers", "Bus leaves the office at 9 am", "Meghna Green Land, Sonargaon", 5, "09:00"], ["Meeting with the lawyer", "Deed search result and registration steps", "Ain Sheba Chambers (demo)", -16, "15:00"]],
     poll: ["How should we use the ground floor?", "The architect needs our decision this month.", "Market", "Parking", "Community hall"],
   });
   return { totalShares: 42, landSettings: { land_name: "Meghna Green Land", location: "Sonargaon, Narayanganj (demo)", mouza: "Char Isapur (fictional)", dag_numbers: "000/00", khatian: "000", area: 33, area_unit: "decimal", seller_name: "Abdul Gafur (demo)", agreed_price: 14_000_000, booking_date: after(0, 10), planned_uses: ["market", "residential"], sale_total_shares: 60, sale_price_per_share: 450_000, sale_launch_date: addDays(today, -28) } };

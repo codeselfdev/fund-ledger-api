@@ -21,6 +21,8 @@ Run it where the API runs (in production: a terminal in the API container), afte
 | Payroll & PF | Nesta Services Payroll | 24 employees, attendance, leave, five paid months and one prepared |
 | Institute | Bright Future School | 36 students, 3 classes, routine, attendance, fees, published results. Needs `INSTITUTE_ENABLED=true` |
 
+Every project also has a bank and a cash account, paid and pending expenses with categories, transfers, notices, and past and upcoming events. Event and vote reminders are marked as already sent, so the demo does not push to phones.
+
 A type that is switched off is skipped; rerun with the same emails after enabling it and only that project is added.
 
 - **Logins.** Both emails sign in with a normal emailed code, so use addresses you can open, or list both in `DEMO_ACCOUNT_EMAIL` to sign in with the fixed `DEMO_ACCOUNT_OTP` and send no email. The member is Tanvir Ahmed, M-001. In the school project he is also a parent.

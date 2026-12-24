@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import type { PayrollEmployee } from "@prisma/client";
 import { addDays, addMonths, date, json, keys, newId, weekday, type DemoContext } from "./core.js";
-import { recordExpense, recordIncome } from "./member-ledger.js";
+import { community, recordExpense, recordIncome, recordTransfer } from "./member-ledger.js";
 import { ROSTER, demoMobile } from "./roster.js";
 import { drawSlip } from "./slips.js";
 import { DEFAULT_SETTINGS, monthEnd, salaryRow, workingDates } from "../../modules/payroll/payroll.policy.js";
@@ -100,6 +100,11 @@ export function accounting(ctx: DemoContext, counter: DocumentCounter) {
     if (item.quantity! < 0) throw new Error(`Demo stock is negative for ${item.name}`);
     rows.add("stockMovement", { ...scope, itemId: item.id, locationId: store.id, type: s.type, quantity: s.delta, quantityAfter: item.quantity!, referenceType: s.referenceType, referenceId: s.ref, createdById: by, createdAt: s.at });
   }
+  recordTransfer(ctx, { from: cash.id, to: bank.id, amount: 200_000, day: addDays(today, -9), note: "Shop cash deposited to bank" });
+  community(ctx, {
+    notices: [["Year-end stock count", "The warehouse is closed for the stock count next Friday. Please finish deliveries before that."], ["New price list", "Paper and toner prices changed this month. Use the updated price in every quotation."]],
+    events: [["Year-end stock count", "Count every item and match it with the stock list", "Main warehouse", 8, "09:00"], ["Dealer meet", "Meet dealers and present the new office range", "Hotel hall, Motijheel (demo)", 15, "16:00"], ["Monthly sales review", "Sales, collection and overdue customers", "Petra Traders office", -12, "11:00"]],
+  });
   return { totalShares: 1, stockManagementEnabled: true };
 }
 
@@ -144,6 +149,13 @@ export function billing(ctx: DemoContext) {
     rows.add("billingAdjustment", { ...scope, customerId: flats[i]!.customer.id, invoiceId: latest[i]!.id, kind, amount, reason, ...keys({ i, kind }), createdById: by, createdAt: ctx.at(addDays(today, -1)) });
   for (const [i, category, description, urgent, status, assignedTo, back] of [[5, "Lift", "Lift stopped between the 4th and 5th floor", true, "open", null, 0], [2, "Water", "No water in the kitchen since morning", false, "progress", "Babul, plumber", 1], [3, "Cleaning", "Garbage was not collected from the 1st floor", false, "open", null, 1], [9, "Billing", "Parking charge needs a second look", false, "progress", "Accounts desk", 3], [0, "Security", "Gate light is not working", false, "resolved", "Kalam, electrician", 8], [17, "Generator", "Generator noise after 11 pm", false, "resolved", "Maintenance team", 12]] as const)
     rows.add("billingComplaint", { ...scope, customerId: flats[i]!.customer.id, category, description, urgent, status, assignedTo, resolvedAt: status === "resolved" ? ctx.at(addDays(today, -back + 2)) : null, ...keys({ description }), createdById: by, createdAt: ctx.at(addDays(today, -back), "09:20") });
+  recordExpense(ctx, { title: "Generator diesel, 80 litre", amount: 8_720, day: addDays(today, -6), vendor: "City Filling Station (demo)", category: "Generator", kind: "services", accountId: cash.id });
+  recordExpense(ctx, { title: "Water pump repair", amount: 16_500, day: addDays(today, -1), vendor: "Bandhan Engineering", category: "Maintenance", kind: "services", accountId: bank.id, status: "pending" });
+  recordTransfer(ctx, { from: cash.id, to: bank.id, amount: 25_000, day: addDays(today, -4), note: "Cash collection deposited to bank" });
+  community(ctx, {
+    notices: [["Lift maintenance on Friday", "Lift 1 will be closed from 10 am to 1 pm for its monthly service."], ["Service charge for this month", "Please pay by the 10th. You can pay by bKash, Nagad, bank or at the office."], ["Water tank cleaning", "Store some water: supply will stop for three hours on Saturday morning."]],
+    events: [["Annual general meeting", "Yearly accounts, new committee and the parking rules", "Rooftop hall, Green View Tower", 12, "18:00"], ["Water tank cleaning", "Supply stops for three hours", "Green View Tower", 3, "08:00"], ["Fire safety drill", "How to use the extinguishers and the fire stairs", "Ground floor", -14, "10:00"]],
+  });
   return { totalShares: 1, billingSettings: { category: "apartment_community", automatic_advance: true } };
 }
 
@@ -203,6 +215,20 @@ export function payroll(ctx: DemoContext) {
     const receiptFileId = ctx.attach(receiptName, "payroll_receipt", by, drawSlip({ issuer: "Employee expense bill", title: `${kind} bill`, subtitle: "Reimbursement", amount, stamp: "FOR APPROVAL · DEMO", rows: [["Date", addDays(today, -2)], ["Employee", staff[e]![0]], ["Department", staff[e]![2]], ["Details", note]] }), at);
     rows.add("payrollBill", { ...scope, employeeId: employees[e]!.id, category: kind, amount, date: date(addDays(today, -2)), note, receiptFileId, receiptName, receiptType: "image/png", status: "submitted", history: json([audit("Submitted", by, at)]), createdById: by, createdAt: at });
   }
+  const petty = ctx.account("Petty cash", "cash").id, office = ctx.account("Office Expense Account", "bank").id, opening = addDays(`${months[0]}-01`, -8);
+  recordIncome(ctx, { source: "Company funding", description: "Office expense funding", amount: 900_000, day: opening, accountId: office });
+  recordTransfer(ctx, { from: office, to: petty, amount: 90_000, day: addDays(opening, 1), note: "Petty cash" });
+  months.forEach((month, mi) => {
+    recordExpense(ctx, { title: "Office rent", amount: 85_000, day: inMonth(ctx, month, 5), vendor: "Building owner", category: "Office rent", kind: "services", accountId: office });
+    recordExpense(ctx, { title: "Electricity and internet", amount: 21_400 + mi * 650, day: inMonth(ctx, month, 10), vendor: "Utility bills", category: "Utilities", kind: "services", accountId: office });
+    recordExpense(ctx, { title: "Tea, snacks and cleaning", amount: 9_200 + mi * 180, day: inMonth(ctx, month, 12), vendor: "Office supplies", category: "Office running cost", kind: "services", accountId: petty });
+  });
+  recordExpense(ctx, { title: "Two laptops for new developers", amount: 148_000, day: addDays(today, -1), vendor: "Orbit IT Solutions (demo)", category: "Equipment", kind: "materials", accountId: office, status: "pending" });
+  community(ctx, {
+    notices: [["Salary date this month", "Salary will be paid on the 1st. Please send your bills before the 28th."], ["Leave balance", "Check your remaining casual and annual leave in the app before the year ends."], ["New attendance rule", "Check in from the office before 9:15 am. Ask HR to record field visits."]],
+    events: [["Annual staff dinner", "Dinner, awards and long service gifts", "Banani Club hall (demo)", 14, "19:00"], ["Performance review week", "Each team lead meets their members", "Meeting room 2", 6, "10:00"], ["Provident fund briefing", "How your PF grows and when you can withdraw", "Training room", -11, "15:00"]],
+    poll: ["Where should the staff picnic be?", "Vote before the end of the week.", "Gazipur resort", "Padma riverside", "Cumilla"],
+  });
   return { totalShares: 1 };
 }
 
@@ -269,7 +295,19 @@ export function institute(ctx: DemoContext, teachers: Array<{ id: string; name: 
     const at = ctx.at(addDays(today, -back), "13:00"), post = rows.add("institutePost", { ...scope, kind, title, body, authorUserId: teachers[2]!.id, groupIds: groups.map(g => g.group.id), fileIds: [], sentAt: at, dueOn: kind === "homework" ? date(addDays(today, 2)) : null, createdAt: at });
     rows.add("institutePostRecipient", { ...scope, postId: post.id, studentId: guardianStudent[0]!, userId: people.demoMember, deliveredAt: at });
   }
-  recordExpense(ctx, { title: "Exam paper and printing", amount: 9_800, day: addDays(examStart, -2) < `${months[0]}-20` ? addDays(today, -5) : addDays(today, -12), vendor: "Shapla Printers", category: "Examination", kind: "services", accountId: bank.id });
+  recordIncome(ctx, { source: "School fund", description: "Opening balance", amount: 250_000, day: addDays(`${months[0]}-01`, -3), accountId: bank.id });
+  months.forEach((month, mi) => {
+    recordExpense(ctx, { title: "Electricity and internet", amount: 7_800 + mi * 300, day: inMonth(ctx, month, 14), vendor: "Utility bills", category: "Utilities", kind: "services", accountId: bank.id });
+    recordExpense(ctx, { title: "Cleaning and guard", amount: 16_000, day: inMonth(ctx, month, 15), vendor: "School staff", category: "Staff", kind: "services", accountId: bank.id });
+    recordExpense(ctx, { title: "Chalk, markers and paper", amount: 3_450 + mi * 120, day: inMonth(ctx, month, 16), vendor: "Rahim Stationery", category: "Stationery", kind: "materials", accountId: cash.id });
+  });
+  recordExpense(ctx, { title: "Exam paper and printing", amount: 9_800, day: addDays(today, -12), vendor: "Shapla Printers", category: "Examination", kind: "services", accountId: bank.id });
   recordExpense(ctx, { title: "Library books", amount: 14_500, day: addDays(today, -4), vendor: "Boi Ghor (demo)", category: "Library", kind: "materials", accountId: bank.id });
+  recordExpense(ctx, { title: "Science lab equipment", amount: 32_000, day: addDays(today, -1), vendor: "Edu Lab Supplies (demo)", category: "Laboratory", kind: "materials", accountId: bank.id, status: "pending" });
+  recordTransfer(ctx, { from: cash.id, to: bank.id, amount: 15_000, day: addDays(today, -3), note: "Fee cash deposited to bank" });
+  community(ctx, {
+    notices: [["Parents' meeting on Thursday", "Please meet the class teacher between 10 am and 1 pm."], ["Second term results published", "Report cards are ready in the app."]],
+    events: [["Annual sports day", "Races, football and prize giving", "School playground", 11, "09:00"], ["Parents' meeting", "Second term results and attendance", "Classrooms", 5, "10:00"], ["Science fair", "Projects by classes 6 to 8", "School hall", -13, "10:00"]],
+  });
   return { totalShares: 1, instituteSettings: settings };
 }
