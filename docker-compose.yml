@@ -53,6 +53,8 @@ services:
       SMTP_PASS: ${SMTP_PASS:-}
       MAIL_FROM: ${MAIL_FROM:-fundnesta@appnesta.com}
       # Coolify/Compose values must be forwarded into the running API container.
+      DEMO_ACCOUNT_EMAIL: "${DEMO_ACCOUNT_EMAIL:-}"
+      DEMO_ACCOUNT_OTP: "${DEMO_ACCOUNT_OTP:-}"
       AI_SERVICE_URL: "${AI_SERVICE_URL:-}"
       AI_SERVICE_SHARED_SECRET: "${AI_SERVICE_SHARED_SECRET:-}"
       WHATSAPP_ENABLED: "${WHATSAPP_ENABLED:-false}"

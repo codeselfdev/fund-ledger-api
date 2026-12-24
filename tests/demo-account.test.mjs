@@ -25,3 +25,14 @@ test('accepts the env code only for the demo email', () => {
   assert.equal(verifyDemoOtp('sms:+8801700000000', '246810'), false);
   assert.equal(verifyDemoOtp('link:hello.appnesta@gmail.com', '246810'), false);
 });
+
+test('accepts the same code for every listed demo email and nothing else', () => {
+  process.env.DEMO_ACCOUNT_EMAIL = 'demo@appnesta.com, Demo.Member@appnesta.com,'; process.env.DEMO_ACCOUNT_OTP = '246810';
+  for (const email of ['demo@appnesta.com', 'demo.member@appnesta.com']) {
+    assert.equal(isDemoEmail(email), true);
+    assert.equal(verifyDemoOtp(`email:${email}`, '246810'), true);
+    assert.equal(verifyDemoOtp(`email:${email}`, '000000'), false);
+  }
+  for (const contact of ['email:', 'email:member@appnesta.com', 'email:demo@appnesta.com, demo.member@appnesta.com', 'email:xdemo@appnesta.com']) assert.equal(verifyDemoOtp(contact, '246810'), false);
+  assert.equal(isDemoEmail(''), false);
+});

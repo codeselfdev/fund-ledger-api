@@ -23,7 +23,7 @@ Run it where the API runs (in production: a terminal in the API container), afte
 
 A type that is switched off is skipped; rerun with the same emails after enabling it and only that project is added.
 
-- **Logins.** Both emails sign in with a normal emailed code, so use addresses you can open. The member is Tanvir Ahmed, M-001. In the school project he is also a parent.
+- **Logins.** Both emails sign in with a normal emailed code, so use addresses you can open, or list both in `DEMO_ACCOUNT_EMAIL` to sign in with the fixed `DEMO_ACCOUNT_OTP` and send no email. The member is Tanvir Ahmed, M-001. In the school project he is also a parent.
 - **Members.** 12 paid in full, 5 holding advance, 8 with only the current installment open, 3 awaiting approval, 5 one installment behind, 2 long overdue; the demo member has half of the current one left.
 - **Safe contacts.** Demo numbers start with 010, which no Bangladeshi operator uses. Rows are written directly, so the command sends no email, SMS, push or WhatsApp message.
 - **Sample papers.** Cheques and slips name a fictional bank and are marked SPECIMEN / DEMO.
