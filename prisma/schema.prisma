@@ -252,6 +252,8 @@ model Project {
   landLinks LandLink[]
   landShareSales LandShareSale[]
   landDocuments LandDocument[]
+  landShareCategories LandShareCategory[]
+  landSaleInstallments LandSaleInstallment[]
   deletionStartedAt DateTime? @map("deletion_started_at")
   payrollPortalRecords PayrollPortalRecord[]
   constructionRequisitions ConstructionRequisition[]
@@ -4412,12 +4414,58 @@ model LandLink {
   @@map("land_links")
 }
 
+/// A kind of land share put up for sale (Large, Extra large, Penthouse, a flat size...). Each has its own count and asking price.
+model LandShareCategory {
+  id            String   @id @default(cuid())
+  tenantId      String   @map("tenant_id")
+  projectId     String   @map("project_id")
+  name          String
+  description   String?
+  sharesForSale Int      @map("shares_for_sale")
+  askingPrice   Int      @map("asking_price")
+  sortOrder     Int      @default(0) @map("sort_order")
+  isActive      Boolean  @default(true) @map("is_active")
+  createdById   String   @map("created_by_id")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  project Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  sales   LandShareSale[]
+
+  @@unique([projectId, name])
+  @@index([tenantId, projectId, isActive])
+  @@map("land_share_categories")
+}
+
+/// One due amount in a share buyer's payment plan: the down payment, then each installment.
+model LandSaleInstallment {
+  id        String   @id @default(cuid())
+  tenantId  String   @map("tenant_id")
+  projectId String   @map("project_id")
+  saleId    String   @map("sale_id")
+  label     String
+  amount    Int
+  dueDate   DateTime @db.Date @map("due_date")
+  sortOrder Int      @map("sort_order")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  project Project       @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  sale    LandShareSale @relation(fields: [saleId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, projectId, dueDate])
+  @@index([saleId, sortOrder])
+  @@map("land_sale_installments")
+}
+
 model LandShareSale {
   id            String         @id @default(cuid())
   tenantId      String         @map("tenant_id")
   projectId     String         @map("project_id")
   buyerName     String         @map("buyer_name")
   buyerMobile   String?        @map("buyer_mobile")
+  buyerEmail    String?        @map("buyer_email")
+  buyerAddress  String?        @map("buyer_address")
+  categoryId    String?        @map("category_id")
   shares        Int
   pricePerShare Int            @map("price_per_share")
   totalAmount   Int            @map("total_amount")
@@ -4430,8 +4478,12 @@ model LandShareSale {
 
   project Project    @relation(fields: [projectId], references: [id], onDelete: Cascade)
   links   LandLink[]
+  category     LandShareCategory?    @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  installments LandSaleInstallment[]
+  documents    LandDocument[]
 
   @@index([tenantId, projectId, status])
+  @@index([categoryId])
   @@map("land_share_sales")
 }
 
@@ -4445,6 +4497,7 @@ model LandDocument {
   stageId      String?              @map("stage_id")
   entryType    LandEntryType?       @map("entry_type")
   entryId      String?              @map("entry_id")
+  saleId       String?              @map("sale_id")
   documentDate DateTime?            @db.Date @map("document_date")
   note         String?
   uploadedById String               @map("uploaded_by_id")
@@ -4453,8 +4506,10 @@ model LandDocument {
 
   project Project    @relation(fields: [projectId], references: [id], onDelete: Cascade)
   stage   LandStage? @relation(fields: [stageId], references: [id], onDelete: SetNull)
+  sale    LandShareSale? @relation(fields: [saleId], references: [id], onDelete: SetNull)
 
   @@index([tenantId, projectId, deletedAt])
   @@index([projectId, entryType, entryId])
+  @@index([saleId])
   @@map("land_documents")
 }

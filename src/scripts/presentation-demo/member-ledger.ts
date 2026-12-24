@@ -1,6 +1,6 @@
 /**
  * The member story shared by Fund / Shares, Construction and Land development:
- * 36 members, five past installments and one current, with every payment state on show.
+ * 36 members (or a chosen part of the roster), five past installments and one current, with every payment state on show.
  */
 import type { DepositStatus, PaymentMethod } from "@prisma/client";
 import { addDays, addMonths, date, iso, type DemoContext } from "./core.js";
@@ -36,15 +36,20 @@ export type LedgerOptions = {
   bankId: string; cashId: string;
   /** Mobile wallets only make sense for small tickets. */
   walletLimit: number;
+  /** Roster positions to include (position 0, the demo member login, is required). All 36 when left out. */
+  memberIndexes?: readonly number[];
 };
 
 export function buildMemberLedger(ctx: DemoContext, o: LedgerOptions) {
   const { rows, scope, people, today } = ctx;
   const start = addMonths(today, -7);
-  const members = ROSTER.map((m, i) => rows.add("member", {
+  const included = new Set(o.memberIndexes ?? ROSTER.map((_, i) => i));
+  if (!included.has(0)) throw new Error("The demo member login (roster position 0) must be included");
+  const members = ROSTER.map((m, i) => included.has(i) ? rows.add("member", {
     ...scope, mid: m.mid, name: m.name, mobile: m.mobile, address: m.address, profile: m.profile, shares: m.shares,
     userId: i === 0 ? people.demoMember : null, status: "active", createdAt: ctx.at(addDays(start, Math.floor(i / 6)), `10:${10 + i}`),
-  }));
+  }) : null);
+  const shares = ROSTER.reduce((n, m, i) => n + (included.has(i) ? m.shares : 0), 0);
   rows.add("projectMembership", { ...scope, userId: people.demoMember, role: "member", memberId: members[0]!.id });
 
   const currentDue = addDays(today, 8);
@@ -52,11 +57,11 @@ export function buildMemberLedger(ctx: DemoContext, o: LedgerOptions) {
   const schedules = o.installments.map((name, i) => {
     const announced = i === 5 ? addDays(today, -12) : addDays(dueDates[i]!, -20);
     return rows.add("schedule", {
-      ...scope, name, unitAmount: o.unit, totalAmount: o.unit * ROSTER.reduce((n, m) => n + m.shares, 0), dueDate: date(dueDates[i]!),
+      ...scope, name, unitAmount: o.unit, totalAmount: o.unit * shares, dueDate: date(dueDates[i]!),
       status: "active", createdById: people.owner, createdAt: ctx.at(announced, "09:30"),
     });
   });
-  const dues = members.map((member, m) => schedules.map((schedule, i) => rows.add("due", {
+  const dues = members.map((member, m) => !member ? [] : schedules.map((schedule, i) => rows.add("due", {
     ...scope, scheduleId: schedule.id, memberId: member.id, amount: o.unit * ROSTER[m]!.shares, paidAmount: 0, waivedAmount: 0, penaltyDue: 0, penaltyPaid: 0,
     dueDate: date(dueDates[i]!), status: i === 5 ? "upcoming" : "overdue", createdAt: schedule.createdAt,
   })));
@@ -108,6 +113,7 @@ export function buildMemberLedger(ctx: DemoContext, o: LedgerOptions) {
   };
 
   PLANS.forEach((plan, m) => {
+    if (!included.has(m)) return;
     const amountDue = o.unit * ROSTER[m]!.shares, half = Math.round(amountDue / 2);
     [...plan.story].forEach((code, i) => {
       const due = dueDates[i]!, onTime = i === 5 ? addDays(today, -(m % 7)) : addDays(due, -(1 + m % 6));
@@ -131,16 +137,18 @@ export function buildMemberLedger(ctx: DemoContext, o: LedgerOptions) {
       due.paidAmount = amountDue; due.status = "paid"; due.paidAt = schedules[5]!.createdAt;
     }
   });
-  for (const m of [34, 35]) fee(m, 2, "Unpaid after the due date");
+  for (const m of [34, 35]) if (included.has(m)) fee(m, 2, "Unpaid after the due date");
 
-  followUps(ctx, members.map(m => m.id), dues.map(list => list.reduce((n, d) => n + d.amount - d.paidAmount! + d.penaltyDue! - d.penaltyPaid!, 0)));
+  followUps(ctx, members.map(m => m?.id ?? null), dues.map(list => list.reduce((n, d) => n + d.amount - d.paidAmount! + d.penaltyDue! - d.penaltyPaid!, 0)));
   return { members, schedules, dues, dueDates };
 }
 
 /** Calls and promises behind the overdue members, so Follow-ups has something to act on. */
-function followUps(ctx: DemoContext, members: string[], owed: number[]) {
+/** Positions left out of the roster (null) get no calls or recognitions. */
+function followUps(ctx: DemoContext, members: Array<string | null>, owed: number[]) {
   const { rows, scope, people, today } = ctx;
   const call = (m: number, days: number, outcome: "committed" | "no_answer", summary: string, promise?: { in: number; amount: number; status: "pending" | "broken" }) => {
+    if (!members[m]) return;
     const at = ctx.at(addDays(today, -days), "16:20");
     const log = rows.add("memberCallLog", { ...scope, memberId: members[m]!, outcome, summary, calledAt: at, createdById: people.accountant, createdAt: at });
     if (promise) {
@@ -156,8 +164,8 @@ function followUps(ctx: DemoContext, members: string[], owed: number[]) {
   call(30, 3, "committed", "Salary due next week, will pay then", { in: 6, amount: Math.round(owed[30]! / 2), status: "pending" });
   call(33, 2, "no_answer", "No answer, sent a message instead");
   for (const [m, title, note, minutes, days] of [[5, "Supervised the slab casting", "Stayed on site through the full pour", 540, 26], [1, "Negotiated the cement rate", "Saved about Tk 18 per bag for the project", 180, 41]] as const)
-    rows.add("memberRecognition", { ...scope, memberId: members[m]!, title, note, effortDate: date(addDays(today, -days)), effortMinutes: minutes, status: "accredited", requestedById: people.accountant, reviewedById: people.owner, reviewedAt: ctx.at(addDays(today, -days + 2)), createdAt: ctx.at(addDays(today, -days + 1)) });
-  rows.add("memberRecognition", { ...scope, memberId: members[9]!, title: "Prepared the audit papers", note: "Matched six months of vouchers", effortDate: date(addDays(today, -3)), effortMinutes: 240, status: "pending", requestedById: people.accountant, createdAt: ctx.at(addDays(today, -2)) });
+    if (members[m]) rows.add("memberRecognition", { ...scope, memberId: members[m]!, title, note, effortDate: date(addDays(today, -days)), effortMinutes: minutes, status: "accredited", requestedById: people.accountant, reviewedById: people.owner, reviewedAt: ctx.at(addDays(today, -days + 2)), createdAt: ctx.at(addDays(today, -days + 1)) });
+  if (members[9]) rows.add("memberRecognition", { ...scope, memberId: members[9]!, title: "Prepared the audit papers", note: "Matched six months of vouchers", effortDate: date(addDays(today, -3)), effortMinutes: 240, status: "pending", requestedById: people.accountant, createdAt: ctx.at(addDays(today, -2)) });
 }
 
 type CostInput = { title: string; amount: number; day: string; vendor: string; category: string; kind: "materials" | "construction" | "professional" | "services" | "survey"; accountId: string; status?: "paid" | "approved" | "pending" };

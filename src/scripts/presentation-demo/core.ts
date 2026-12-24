@@ -29,7 +29,7 @@ const WRITE_ORDER = [
   "account", "upload", "vendor", "expenseCategoryDef", "incomeCategory", "customer", "inventoryLocation", "inventoryItem", "member", "projectMembership",
   "transfer", "schedule", "due", "duePenaltyEntry", "deposit", "depositAllocation", "receipt", "expense", "accountTransaction",
   "memberCallLog", "paymentCommitment", "memberRecognition", "projectNotice", "projectEvent", "poll", "pollOption", "pollVote",
-  "landStage", "landShareSale", "landLink", "landDocument",
+  "landStage", "landShareCategory", "landShareSale", "landSaleInstallment", "landLink", "landDocument",
   "constructionPhase", "constructionCostHead", "constructionBoq", "constructionCostAllocation", "constructionContractor", "constructionContract", "constructionRunningBill",
   "constructionSupplierBill", "constructionLaborEntry", "constructionPayment", "constructionMaterialEntry", "constructionWasteLimit", "constructionChangeOrder", "constructionSiteLog",
   "businessDocument", "businessPayment", "purchase", "purchaseItem", "stockMovement",

@@ -108,18 +108,105 @@ export const linkSchema = z.object({
   purpose: z.enum(LAND_LINK_PURPOSES).default("general")
 }).strict().refine((value) => value.purpose !== "land_price" || value.entry_type === "expense", { message: "Only an expense can be a land price payment", path: ["purpose"] });
 
+export const categoryCreateSchema = z.object({
+  name: text(80).min(2),
+  description: text(500).optional(),
+  shares_for_sale: z.number().int().positive().max(1_000_000),
+  asking_price: positiveMoney,
+  sort_order: z.number().int().min(0).max(100_000).optional()
+}).strict().refine((value) => value.shares_for_sale * value.asking_price <= MAX_MONEY, { message: "Shares times the asking price is larger than the supported amount", path: ["asking_price"] });
+
+export const categoryUpdateSchema = z.object({
+  name: text(80).min(2).optional(),
+  description: text(500).nullable().optional(),
+  shares_for_sale: z.number().int().positive().max(1_000_000).optional(),
+  asking_price: positiveMoney.optional(),
+  sort_order: z.number().int().min(0).max(100_000).optional(),
+  is_active: z.boolean().optional()
+}).strict().refine((value) => Object.keys(value).length > 0, { message: "Nothing to change" });
+
+const planRowSchema = z.object({ label: text(60).min(1), due_date: dateSchema, amount: positiveMoney }).strict();
+
 export const saleCreateSchema = z.object({
+  category_id: z.string().min(1).optional(),
   buyer_name: text(150).min(2),
   buyer_mobile: text(30).optional(),
+  buyer_email: z.string().trim().toLowerCase().email().max(150).optional(),
+  buyer_address: text(300).optional(),
   shares: z.number().int().positive().max(10_000_000),
   price_per_share: positiveMoney,
   sale_date: dateSchema,
+  /** The buyer's payment plan: down payment first, then installments. Left out, the full price is due on the sale date. */
+  plan: z.array(planRowSchema).min(1).max(240).optional(),
   note: text(500).optional()
-}).strict().refine((value) => value.shares * value.price_per_share <= MAX_MONEY, { message: "The sale total is larger than the supported amount", path: ["price_per_share"] });
+}).strict()
+  .refine((value) => value.shares * value.price_per_share <= MAX_MONEY, { message: "The sale total is larger than the supported amount", path: ["price_per_share"] })
+  .refine((value) => !value.plan || value.plan.reduce((sum, row) => sum + row.amount, 0) === value.shares * value.price_per_share, { message: "The payment plan must add up to the sale total", path: ["plan"] })
+  .refine((value) => !value.plan || value.plan.every((row, i) => i === 0 || row.due_date >= value.plan![i - 1]!.due_date), { message: "Put the payment plan in date order", path: ["plan"] })
+  .refine((value) => !value.plan || value.plan[0]!.due_date >= value.sale_date, { message: "The first payment cannot be due before the sale date", path: ["plan"] });
 
-export const saleUpdateSchema = z.object({
-  status: z.literal("cancelled")
-}).strict();
+export const saleUpdateSchema = z.union([
+  z.object({ status: z.literal("cancelled") }).strict(),
+  z.object({
+    buyer_name: text(150).min(2).optional(),
+    buyer_mobile: text(30).nullable().optional(),
+    buyer_email: z.string().trim().toLowerCase().email().max(150).nullable().optional(),
+    buyer_address: text(300).nullable().optional(),
+    note: text(500).nullable().optional()
+  }).strict().refine((value) => Object.keys(value).length > 0, { message: "Nothing to change" })
+]);
+
+/** Where a buyer's payment plan stands. */
+export enum SaleDueStatus { Paid = "paid", Overdue = "overdue", Due = "due", Upcoming = "upcoming" }
+
+export enum SalePlanLabel { DownPayment = "Down payment", FullPrice = "Full price" }
+
+/** Adds whole months to a YYYY-MM-DD date, keeping the day where the month allows (31 Jan + 1 month = 28/29 Feb). */
+export function addMonthsToDate(value: string, months: number) {
+  const [y, m, d] = value.split("-").map(Number) as [number, number, number];
+  const target = new Date(Date.UTC(y, m - 1 + months, 1));
+  const last = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
+  target.setUTCDate(Math.min(d, last));
+  return target.toISOString().slice(0, 10);
+}
+
+/**
+ * A buyer's payment plan: an optional down payment on the sale date, then equal installments
+ * every few months. Whole taka; the last installment takes any remainder so the plan adds up.
+ */
+export function buildSalePlan(input: { total: number; saleDate: string; downPayment: number; installments: number; everyMonths: number; firstDueDate: string }) {
+  const { total, saleDate, installments, everyMonths, firstDueDate } = input;
+  const down = Math.min(Math.max(0, Math.round(input.downPayment)), total);
+  if (installments <= 0 || down === total) return [{ label: down > 0 && down < total ? SalePlanLabel.DownPayment : SalePlanLabel.FullPrice, due_date: saleDate, amount: total }];
+  const rest = total - down, each = Math.floor(rest / installments);
+  const rows: Array<{ label: string; due_date: string; amount: number }> = down > 0 ? [{ label: SalePlanLabel.DownPayment, due_date: saleDate, amount: down }] : [];
+  for (let i = 0; i < installments; i++) {
+    rows.push({ label: `Installment ${i + 1}`, due_date: addMonthsToDate(firstDueDate, i * everyMonths), amount: i === installments - 1 ? rest - each * (installments - 1) : each });
+  }
+  return rows.filter((row) => row.amount > 0);
+}
+
+/**
+ * Spreads what a buyer has paid over their plan in due-date order, oldest first.
+ * Returns each row's paid and remaining amounts and status, and what is due now.
+ */
+export function salePlanStatus(plan: ReadonlyArray<{ id?: string; label: string; due_date: string; amount: number }>, collected: number, today: string) {
+  let left = Math.max(0, collected);
+  const rows = plan.map((row) => {
+    const paid = Math.min(row.amount, left);
+    left -= paid;
+    const remaining = row.amount - paid;
+    const status = remaining === 0 ? SaleDueStatus.Paid : row.due_date < today ? SaleDueStatus.Overdue : row.due_date === today ? SaleDueStatus.Due : SaleDueStatus.Upcoming;
+    return { ...row, paid, remaining, status };
+  });
+  const next = rows.find((row) => row.remaining > 0) ?? null;
+  return {
+    rows,
+    due_now: rows.filter((row) => row.due_date <= today).reduce((sum, row) => sum + row.remaining, 0),
+    overdue: rows.filter((row) => row.status === SaleDueStatus.Overdue).reduce((sum, row) => sum + row.remaining, 0),
+    next_due: next ? { label: next.label, due_date: next.due_date, amount: next.remaining } : null
+  };
+}
 
 export const salePaymentSchema = z.object({
   account_id: z.string().min(1),
@@ -135,6 +222,8 @@ export const documentCreateSchema = z.object({
   title: text(150).min(2),
   category: z.enum(LAND_DOCUMENT_CATEGORIES).default("other"),
   stage_id: z.string().min(1).nullable().optional(),
+  /** Files the document under a share buyer (agreement, ID copy, allotment letter...). */
+  sale_id: z.string().min(1).optional(),
   entry_type: z.enum(LAND_DOCUMENT_ENTRY_TYPES).optional(),
   entry_id: z.string().min(1).optional(),
   document_date: dateSchema.optional(),
@@ -145,7 +234,8 @@ export const documentQuerySchema = z.object({
   category: z.enum(LAND_DOCUMENT_CATEGORIES).optional(),
   stage_id: z.string().min(1).optional(),
   entry_type: z.enum(LAND_DOCUMENT_ENTRY_TYPES).optional(),
-  entry_id: z.string().min(1).optional()
+  entry_id: z.string().min(1).optional(),
+  sale_id: z.string().min(1).optional()
 });
 
 /**
@@ -188,6 +278,8 @@ export interface LandTotals {
   saleValue: number;
   saleCollected: number;
   cashBalance: number;
+  /** Set when the project sells shares by category; replaces the single total and price. */
+  categoryPlan?: { totalShares: number; plannedValue: number; unsoldValue: number } | null;
 }
 
 const percent = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 1000) / 10 : 0);
@@ -195,9 +287,10 @@ const percent = (part: number, whole: number) => (whole > 0 ? Math.round((part /
 /** Headline figures for the land project overview. Every input is whole taka. */
 export function landSummary(t: LandTotals) {
   const landRemaining = Math.max(0, t.agreedPrice - t.landPricePaid);
-  const plannedSaleValue = t.saleTotalShares > 0 && t.salePricePerShare > 0 ? t.saleTotalShares * t.salePricePerShare : 0;
-  const unsoldShares = Math.max(0, t.saleTotalShares - t.sharesSold);
-  const expectedSaleValue = t.saleValue + unsoldShares * t.salePricePerShare;
+  const plan = t.categoryPlan, totalShares = plan ? plan.totalShares : t.saleTotalShares;
+  const plannedSaleValue = plan ? plan.plannedValue : t.saleTotalShares > 0 && t.salePricePerShare > 0 ? t.saleTotalShares * t.salePricePerShare : 0;
+  const unsoldShares = Math.max(0, totalShares - t.sharesSold);
+  const expectedSaleValue = t.saleValue + (plan ? plan.unsoldValue : unsoldShares * t.salePricePerShare);
   // Land paid through expenses is already inside expensesPaid/expensesPending.
   const totalCost = t.expensesPaid + t.expensesPending + landRemaining;
   return {
@@ -216,15 +309,16 @@ export function landSummary(t: LandTotals) {
       paid_percent: percent(t.contributionsPaid, t.contributionsCalled)
     },
     share_sale: {
-      total_shares: t.saleTotalShares,
-      price_per_share: t.salePricePerShare,
+      total_shares: totalShares,
+      price_per_share: plan ? 0 : t.salePricePerShare,
+      by_category: Boolean(plan),
       planned_value: plannedSaleValue,
       sold_shares: t.sharesSold,
       available_shares: unsoldShares,
       sold_value: t.saleValue,
       collected: t.saleCollected,
       receivable: Math.max(0, t.saleValue - t.saleCollected),
-      sold_percent: percent(t.sharesSold, t.saleTotalShares)
+      sold_percent: percent(t.sharesSold, totalShares)
     },
     money: {
       cash_balance: t.cashBalance,
@@ -255,3 +349,10 @@ export function memberPositions(members: ReadonlyArray<{ id: string; name: strin
     contribution_percent: percent(member.paid + member.advance, totalPaid)
   }));
 }
+
+/** Expense categories a new land development project starts with (the app shows the same names as quick titles). */
+export const LAND_EXPENSE_CATEGORIES = [
+  "Land price payment", "Booking money", "Boundary wall", "Earth filling and development", "Soil test", "Land survey",
+  "Architectural design", "Structural design", "RAJUK approval fee", "Lawyer fee", "Registration and mutation",
+  "Utility connection", "Site security", "Share launch and marketing", "Office and admin",
+] as const;

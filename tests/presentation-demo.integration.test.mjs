@@ -23,16 +23,18 @@ test('every project builds and balances on awkward days, with nothing dated in t
   }
 });
 
-test('member-funded projects show 36 members, six installments and every payment state, each with an attachment', () => {
+test('member-funded projects show 36 members (10 investors on land), six installments and every payment state, each with an attachment', () => {
   for (const spec of PROJECTS.filter(p => p.memberPortal)) {
+    const land = spec.type === 'land_development', size = land ? 10 : 36;
     const { ctx } = buildProject(spec, 'tenant', 'project', team, new Date('2026-12-24T12:00:00Z')), members = ctx.rows.list('member'), deposits = ctx.rows.list('deposit'), dues = ctx.rows.list('due');
-    assert.equal(members.length, 36); assert.equal(new Set(members.map(m => m.mobile)).size, 36);
+    assert.equal(members.length, size, spec.type); assert.equal(new Set(members.map(m => m.mobile)).size, size);
     assert.ok(members.every(m => /^\+88010\d{8}$/.test(m.mobile)), 'numbers use an unassigned operator prefix');
-    assert.equal(ctx.rows.list('schedule').length, 6); assert.equal(dues.length, 216);
+    assert.equal(ctx.rows.list('schedule').length, 6); assert.equal(dues.length, size * 6);
     assert.ok(deposits.every(d => ctx.rows.list('upload').some(u => u.id === d.proofFileId)));
     assert.deepEqual([...new Set(deposits.map(d => d.status))].sort(), ['confirmed', 'pending_accountant', 'pending_approver', 'rejected']);
     assert.deepEqual([...new Set(dues.map(d => d.status))].sort(), ['overdue', 'paid', 'partial', 'upcoming']);
-    assert.equal(deposits.filter(d => d.allocate === 'advance').length, 5);
+    assert.equal(deposits.filter(d => d.allocate === 'advance').length, land ? 2 : 5);
+    if (land) assert.ok(members.some(m => m.userId === team.people.demoMember), 'the demo member login is one of the investors');
   }
 });
 

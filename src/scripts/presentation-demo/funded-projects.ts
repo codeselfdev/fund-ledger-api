@@ -1,7 +1,8 @@
 /** The three member-funded projects: a community building fund, a construction site and a land purchase. */
 import { addDays, addMonths, date, json, keys, weekday, type DemoContext } from "./core.js";
 import { buildMemberLedger, community, recordExpense, recordIncome, recordTransfer } from "./member-ledger.js";
-import { DEFAULT_LAND_STAGES } from "../../modules/land/land.policy.js";
+import { buildSalePlan, DEFAULT_LAND_STAGES, LAND_EXPENSE_CATEGORIES } from "../../modules/land/land.policy.js";
+import { demoMobile } from "./roster.js";
 import { drawSlip } from "./slips.js";
 
 export function fundShares(ctx: DemoContext) {
@@ -132,14 +133,31 @@ export function construction(ctx: DemoContext) {
   return { totalShares: 42, stockManagementEnabled: true, constructionSettings: { building: "Sunrise Heights", site: "Bashundhara R/A, Dhaka (demo)", start_date: begin, end_date: addMonths(begin, 21), financial_target: 58_000_000, total_shares: 42, note: "Fictional project for demonstration." } };
 }
 
+/** Roster positions of the land project's investors. A small group buys land together, so the demo keeps ten. */
+export const LAND_DEMO_INVESTORS = [0, 2, 5, 15, 16, 26, 28, 31, 34, 35] as const;
+
+type LandCategory = typeof LAND_EXPENSE_CATEGORIES[number];
+/** Files each demo land cost under one of the standard land expense categories, by the start of its title. */
+const LAND_COST_CATEGORY: Array<[string, LandCategory]> = [
+  ["Booking money", "Booking money"], ["Land price", "Land price payment"], ["Boundary wall", "Boundary wall"], ["Digital survey", "Land survey"],
+  ["Soil test", "Soil test"], ["Concept plan", "Architectural design"], ["Architectural", "Architectural design"], ["Structural design", "Structural design"],
+  ["Lawyer fee", "Lawyer fee"], ["Plan approval", "RAJUK approval fee"], ["Land caretaker", "Site security"], ["Office rent", "Office and admin"],
+];
+const landCategory = (title: string): LandCategory => LAND_COST_CATEGORY.find(([start]) => title.startsWith(start))?.[1] ?? "Office and admin";
+
 export function landDevelopment(ctx: DemoContext) {
   const { rows, scope, people, today } = ctx;
   const bank = ctx.account("Meghna Green Land Account", "bank", true).id, cash = ctx.account("Cash in hand", "cash").id;
   const { dueDates, schedules } = buildMemberLedger(ctx, {
-    unit: 50_000, bankId: bank, cashId: cash, walletLimit: 50_000, payee: "Meghna Green Land Account",
+    // Ten investors carry the whole land price, so each share is called for more than in the 36-member projects.
+    unit: 200_000, bankId: bank, cashId: cash, walletLimit: 50_000, payee: "Meghna Green Land Account",
+    // Ten investors that still cover every payment state: on time, late, advance, awaiting approval, bounced and overdue.
+    memberIndexes: LAND_DEMO_INVESTORS,
     installments: ["1st call · Land booking", "2nd call · Boundary and survey", "3rd call · Land price and concept plan", "4th call · Design and drawings", "5th call · Registration and legal", "6th call · Balance to land seller"],
   });
   const after = (i: number, days: number) => addDays(dueDates[i]!, days);
+  // The same expense categories a new land project gets from the API.
+  for (const name of LAND_EXPENSE_CATEGORIES) rows.add("expenseCategoryDef", { ...scope, name });
   const budgets = [1_500_000, 900_000, 250_000, 300_000, 700_000, 450_000, 600_000, 1_200_000, 200_000, 12_500_000, 0];
   const done = 5, stages = DEFAULT_LAND_STAGES.map((stage, i) => rows.add("landStage", {
     ...scope, key: stage.key, title: stage.title, sortOrder: (i + 1) * 10, budget: budgets[i]!, status: i < done ? "done" : i < 10 ? "in_progress" : "not_started",
@@ -152,21 +170,38 @@ export function landDevelopment(ctx: DemoContext) {
     ["Architectural drawings", 340_000, 3, 8, 4, "Nokshaghor Architects", false], ["Land price, 4th payment", 1_350_000, 3, 14, 9, "Abdul Gafur (land seller, demo)", true], ["Lawyer fee and deed search", 180_000, 4, 6, 7, "Ain Sheba Chambers (demo)", false], ["Structural design, first part", 160_000, 4, 11, 5, "Nokshaghor Architects", false], ["Land price, 5th payment", 1_100_000, 4, 15, 9, "Abdul Gafur (land seller, demo)", true],
   ];
   for (const [title, amount, i, days, stage, vendor, price] of costs) {
-    const e = recordExpense(ctx, { title, amount, day: after(i, days), vendor, category: price ? "Land price" : "Land development", kind: price ? "services" : "professional", accountId: bank });
+    const e = recordExpense(ctx, { title, amount, day: after(i, days), vendor, category: landCategory(title), kind: price ? "services" : "professional", accountId: bank });
     rows.add("landLink", { ...scope, entryType: "expense", entryId: e.id, stageId: stages[stage]!.id, purpose: price ? "land_price" : "general", createdById: people.accountant });
   }
   for (let i = 0; i < 5; i++) {
-    recordExpense(ctx, { title: "Land caretaker wages", amount: 14_000, day: after(i, 18), vendor: "Site staff", category: "Running cost", kind: "services", accountId: cash });
-    recordExpense(ctx, { title: "Office rent and utilities", amount: 12_500, day: after(i, 19), vendor: "Office landlord", category: "Running cost", kind: "services", accountId: cash });
+    // Investors pay by bank or cheque, so the office draws cash for the monthly running costs.
+    recordTransfer(ctx, { from: bank, to: cash, amount: 30_000, day: after(i, 17), note: "Cash withdrawn for site and office costs" });
+    recordExpense(ctx, { title: "Land caretaker wages", amount: 14_000, day: after(i, 18), vendor: "Site staff", category: landCategory("Land caretaker"), kind: "services", accountId: cash });
+    recordExpense(ctx, { title: "Office rent and utilities", amount: 12_500, day: after(i, 19), vendor: "Office landlord", category: landCategory("Office rent"), kind: "services", accountId: cash });
   }
-  const pending = recordExpense(ctx, { title: "Plan approval application fee", amount: 145_000, day: addDays(today, -1), vendor: "Approval authority (demo)", category: "Land development", kind: "services", accountId: bank, status: "pending" });
+  const pending = recordExpense(ctx, { title: "Plan approval application fee", amount: 145_000, day: addDays(today, -1), vendor: "Approval authority (demo)", category: landCategory("Plan approval"), kind: "services", accountId: bank, status: "pending" });
   rows.add("landLink", { ...scope, entryType: "expense", entryId: pending.id, stageId: stages[6]!.id, purpose: "general", createdById: people.accountant });
-  ([["Shamsul Alam Traders", 3, [600_000, 400_000]], ["Nadia Rahman", 1, [450_000]], ["Green Valley Mart", 2, [300_000]], ["Omar Faruk", 1, [200_000, 100_000]], ["Rupali Fashion House", 2, []]] as Array<[string, number, number[]]>).forEach(([buyerName, shares, payments], n) => {
-    const sold = addDays(today, -26 + n * 4), sale = rows.add("landShareSale", { ...scope, buyerName, shares, pricePerShare: 450_000, totalAmount: shares * 450_000, saleDate: date(sold), note: "Market floor share", createdById: people.accountant, createdAt: ctx.at(sold) });
+  // Shares are sold by category, each with its own count and asking price; buyers pay a down payment, then installments.
+  const shareCategories = ([
+    ["Market floor shop", "Ground floor shop, about 220 sq ft", 24, 450_000], ["Large flat", "1,650 sq ft, 3 bedrooms, south facing", 20, 6_500_000],
+    ["Extra large flat", "2,100 sq ft, 4 bedrooms and a family lounge", 12, 8_200_000], ["Penthouse", "Top floor with a private roof terrace", 2, 14_500_000],
+  ] as const).map(([name, description, sharesForSale, askingPrice], n) => rows.add("landShareCategory", { ...scope, name, description, sharesForSale, askingPrice, sortOrder: (n + 1) * 10, createdById: people.owner, createdAt: ctx.at(addDays(today, -30)) }));
+  const buyers: Array<[string, number, number, number, number, number, number[]]> = [ // buyer, category, shares, days ago, down payment %, installments (every 2 months), payments
+    ["Shamsul Alam Traders", 0, 3, 26, 30, 3, [600_000, 400_000]], ["Nadia Rahman", 0, 1, 22, 30, 3, [450_000]], ["Green Valley Mart", 0, 2, 18, 30, 3, [300_000]],
+    ["Omar Faruk", 0, 1, 14, 30, 3, [200_000, 100_000]], ["Rupali Fashion House", 0, 2, 10, 30, 3, []],
+    ["Farhana Kabir", 1, 1, 40, 30, 6, [1_950_000]], ["Mahbub Hasan", 2, 1, 20, 30, 6, [2_000_000]], ["Sultana Pervin", 3, 1, 3, 30, 4, [4_350_000]],
+  ];
+  buyers.forEach(([buyerName, c, shares, ago, downPercent, count, payments], n) => {
+    const category = shareCategories[c]!, sold = addDays(today, -ago), total = shares * category.askingPrice!;
+    const sale = rows.add("landShareSale", { ...scope, categoryId: category.id, buyerName, buyerMobile: demoMobile(501 + n), buyerAddress: "Dhaka (demo)", shares, pricePerShare: category.askingPrice!, totalAmount: total, saleDate: date(sold), note: `${category.name} share`, createdById: people.accountant, createdAt: ctx.at(sold) });
+    buildSalePlan({ total, saleDate: sold, downPayment: Math.round(total * downPercent / 100), installments: count, everyMonths: 2, firstDueDate: addMonths(sold, 2) })
+      .forEach((row, k) => rows.add("landSaleInstallment", { ...scope, saleId: sale.id, label: row.label, amount: row.amount, dueDate: date(row.due_date), sortOrder: (k + 1) * 10, createdAt: ctx.at(sold) }));
     payments.forEach((amount, p) => {
-      const id = recordIncome(ctx, { source: "Share sale", description: `Share sale · ${buyerName}`, amount, day: addDays(sold, 1 + p * 6), accountId: bank });
+      const id = recordIncome(ctx, { source: "Share sale", description: `Share sale · ${buyerName}`, amount, day: addDays(sold, Math.min(ago, 1 + p * 6)), accountId: bank });
       rows.add("landLink", { ...scope, entryType: "income", entryId: id, stageId: stages[8]!.id, purpose: "share_sale", saleId: sale.id, createdById: people.accountant });
     });
+    const agreement = ctx.attach(`share-agreement-${n + 1}.png`, "land_document", people.accountant, drawSlip({ issuer: "Meghna Green Land", title: "Share sale agreement", subtitle: "Placeholder document", amount: total, stamp: "SAMPLE · DEMO", rows: [["Buyer", buyerName], ["Category", category.name!], ["Shares", String(shares)], ["Date", sold], ["Status", "Signed"]] }), ctx.at(sold));
+    rows.add("landDocument", { ...scope, fileId: agreement, title: `Share sale agreement · ${buyerName}`, category: "sale_agreement", saleId: sale.id, stageId: stages[8]!.id, documentDate: date(sold), note: "Placeholder for demonstration", uploadedById: people.accountant, createdAt: ctx.at(sold) });
   });
   for (const [title, category, stage, i] of [["Sale agreement with land seller", "sale_agreement", 0, 0], ["Mutation khatian copy", "mutation_khatian", 7, 1], ["Digital survey map", "survey_map", 2, 1], ["Soil test report", "soil_test", 2, 1], ["Concept plan, market and residence", "concept_plan", 3, 2], ["Architectural drawings, set A", "architectural_drawing", 4, 3], ["Lawyer's title opinion", "legal", 7, 4]] as const) {
     const day = after(i, 12) < today ? after(i, 12) : today;
@@ -174,7 +209,7 @@ export function landDevelopment(ctx: DemoContext) {
     rows.add("landDocument", { ...scope, fileId, title, category, stageId: stages[stage]!.id, documentDate: date(day), note: "Placeholder for demonstration", uploadedById: people.accountant, createdAt: ctx.at(day) });
   }
   community(ctx, {
-    notices: [["Land registration date", "Registration is planned for next month. Please send your ID copy to the office."], ["Market floor shares are on sale", "Nine shares are sold already. Members can refer buyers to the office."], ["Boundary wall completed", "The first part of the boundary wall is finished."]],
+    notices: [["Land registration date", "Registration is planned for next month. Please send your ID copy to the office."], ["Shops and flats are on sale", "Twelve shares are sold across the market floor, flats and the penthouse. Investors can refer buyers to the office."], ["Boundary wall completed", "The first part of the boundary wall is finished."]],
     events: [["Members' meeting on the concept plan", "Final concept plan, share sale progress and the balance to the seller", "Community hall, Mohammadpur", 9], ["Land visit for new share buyers", "Bus leaves the office at 9 am", "Meghna Green Land, Sonargaon", 5, "09:00"], ["Meeting with the lawyer", "Deed search result and registration steps", "Ain Sheba Chambers (demo)", -16, "15:00"]],
     poll: ["How should we use the ground floor?", "The architect needs our decision this month.", "Market", "Parking", "Community hall"],
   });
