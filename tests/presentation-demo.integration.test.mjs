@@ -1,0 +1,59 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+const url = process.env.PRESENTATION_TEST_DATABASE_URL; // a disposable, migrated database
+process.env.DATABASE_URL = url ?? 'postgresql://unused:unused@127.0.0.1:1/unused';
+process.env.JWT_SECRET ??= 'disposable-presentation-test';
+process.env.UPLOAD_STORAGE = 'local';
+process.env.INSTITUTE_ENABLED = 'true';
+process.env.LAND_DEVELOPMENT_ENABLED = 'true';
+const { PROJECTS, buildProject, parseArgs, run } = await import('../dist/scripts/seed-presentation-demo.js');
+const { takaInWords } = await import('../dist/scripts/presentation-demo/slips.js');
+const team = { people: { owner: 'o', accountant: 'a', approver: 'p', demoMember: 'm' }, teachers: [1, 2, 3, 4, 5].map(n => ({ id: `t${n}`, name: `T${n}` })) };
+const sum = (rows, pick) => rows.reduce((n, r) => n + pick(r), 0);
+
+test('every project builds and balances on awkward days, with nothing dated in the future', () => {
+  for (const now of ['2026-12-24T12:00:00Z', '2026-12-31T18:05:00Z', '2027-01-31T10:00:00Z', '2028-02-29T06:00:00Z', '2027-03-01T01:00:00Z', '2027-05-15T20:00:00Z', '2027-06-04T09:00:00Z']) {
+    for (const spec of PROJECTS) {
+      const { ctx } = buildProject(spec, 'tenant', 'project', team, new Date(now)), label = `${spec.type} on ${now}`;
+      for (const model of ['deposit', 'expense', 'accountTransaction', 'businessDocument', 'billingPayment', 'payrollAttendance', 'instituteFeePayment'])
+        for (const row of ctx.rows.list(model)) assert.ok(+row.createdAt <= +new Date(now), `${label}: future ${model}`);
+      for (const due of ctx.rows.list('due')) assert.equal(due.paidAmount + due.penaltyPaid, sum(ctx.rows.list('depositAllocation').filter(a => a.dueId === due.id), a => a.amount), label);
+    }
+  }
+});
+
+test('member-funded projects show 36 members, six installments and every payment state, each with an attachment', () => {
+  for (const spec of PROJECTS.filter(p => p.memberPortal)) {
+    const { ctx } = buildProject(spec, 'tenant', 'project', team, new Date('2026-12-24T12:00:00Z')), members = ctx.rows.list('member'), deposits = ctx.rows.list('deposit'), dues = ctx.rows.list('due');
+    assert.equal(members.length, 36); assert.equal(new Set(members.map(m => m.mobile)).size, 36);
+    assert.ok(members.every(m => /^\+88010\d{8}$/.test(m.mobile)), 'numbers use an unassigned operator prefix');
+    assert.equal(ctx.rows.list('schedule').length, 6); assert.equal(dues.length, 216);
+    assert.ok(deposits.every(d => ctx.rows.list('upload').some(u => u.id === d.proofFileId)));
+    assert.deepEqual([...new Set(deposits.map(d => d.status))].sort(), ['confirmed', 'pending_accountant', 'pending_approver', 'rejected']);
+    assert.deepEqual([...new Set(dues.map(d => d.status))].sort(), ['overdue', 'paid', 'partial', 'upcoming']);
+    assert.equal(deposits.filter(d => d.allocate === 'advance').length, 5);
+  }
+});
+
+test('arguments are checked and amounts are written in taka words', () => {
+  assert.throws(() => parseArgs([]), /two email addresses/);
+  assert.throws(() => parseArgs(['--owner-email=a@b.co', '--member-email=A@b.co']), /different/);
+  assert.throws(() => parseArgs(['--owner-email=a@b.co', '--member-email=c@b.co', '--aply']), /Unknown option/);
+  assert.equal(parseArgs(['--owner-email=a@b.co', '--member-email=c@b.co']).apply, false);
+  assert.equal(takaInWords(12_75_450), 'Twelve Lakh Seventy Five Thousand Four Hundred Fifty');
+});
+
+test('apply writes once, a rerun changes nothing and other organizations are untouched', { skip: !url }, async () => {
+  const { prisma } = await import('../dist/core/prisma/client.js');
+  try {
+    const other = await prisma.tenant.create({ data: { name: 'Real customer', slug: `real-${Date.now()}` } }), options = parseArgs(['--owner-email=owner@example.com', '--member-email=member@example.com', '--apply']);
+    await run({ ...options, apply: false }, () => {}); assert.equal(await prisma.tenant.count({ where: { slug: 'fund-nesta-presentation' } }), 0);
+    await run(options, () => {});
+    const counts = () => Promise.all(['tenant', 'user', 'project', 'member', 'deposit', 'accountTransaction', 'upload', 'activity'].map(m => prisma[m].count())), before = await counts();
+    await run(options, () => {}); assert.deepEqual(await counts(), before);
+    assert.equal(await prisma.project.count({ where: { tenantId: other.id } }), 0);
+    assert.equal(await prisma.notification.count(), 0); assert.equal(await prisma.billingMessage.count(), 0);
+    await assert.rejects(run({ ...options, ownerEmail: 'someone@example.com' }, () => {}), /other login emails/);
+  } finally { await prisma.$disconnect(); }
+});

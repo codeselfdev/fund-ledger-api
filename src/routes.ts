@@ -19,6 +19,7 @@ import { reportsRouter } from "./modules/reports/report.routes.js";
 import { integrationsRouter, telegramWebhookRouter } from "./modules/integrations/integrations.routes.js";
 import { notificationCampaignRouter } from "./modules/notification-campaigns/campaign.routes.js";
 import { constructionRouter } from "./modules/construction/construction.routes.js";
+import { landRouter } from "./modules/land/land.routes.js";
 import { billingRouter } from "./modules/billing/billing.routes.js";
 import { customersRouter } from './modules/customers/customers.routes.js';
 import { accountingRouter } from "./modules/accounting/accounting.routes.js";
@@ -122,6 +123,7 @@ export function registerRoutes(app: Express) {
   app.use("/v1/billing", billingRouter);
   app.use("/v1/payroll", payrollRouter);
   app.use("/v1/construction", constructionRouter);
+  app.use("/v1/land", landRouter);
   app.use("/v1/fixed-assets", fixedAssetsRouter);
   app.use("/v1/shortcuts", shortcutsRouter);
   app.use("/v1/inventory-categories", inventoryCategoriesRouter);

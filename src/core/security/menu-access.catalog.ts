@@ -14,6 +14,7 @@ export const menuAccessCatalog = [
     "group": "money",
     "project_types": [
       "fund_shares",
+      "land_development",
       "accounting",
       "billing",
       "construction",
@@ -26,6 +27,7 @@ export const menuAccessCatalog = [
     "group": "money",
     "project_types": [
       "fund_shares",
+      "land_development",
       "accounting",
       "billing",
       "construction",
@@ -38,6 +40,7 @@ export const menuAccessCatalog = [
     "group": "money",
     "project_types": [
       "fund_shares",
+      "land_development",
       "accounting",
       "billing",
       "construction",
@@ -50,6 +53,7 @@ export const menuAccessCatalog = [
     "group": "money",
     "project_types": [
       "fund_shares",
+      "land_development",
       "construction"
     ]
   },
@@ -59,6 +63,7 @@ export const menuAccessCatalog = [
     "group": "money",
     "project_types": [
       "fund_shares",
+      "land_development",
       "construction"
     ]
   },
@@ -68,6 +73,7 @@ export const menuAccessCatalog = [
     "group": "money",
     "project_types": [
       "fund_shares",
+      "land_development",
       "accounting",
       "billing",
       "construction",
@@ -80,6 +86,7 @@ export const menuAccessCatalog = [
     "group": "people",
     "project_types": [
       "fund_shares",
+      "land_development",
       "construction"
     ]
   },
@@ -89,6 +96,7 @@ export const menuAccessCatalog = [
     "group": "comm",
     "project_types": [
       "fund_shares",
+      "land_development",
       "accounting",
       "billing",
       "construction",
@@ -101,19 +109,21 @@ export const menuAccessCatalog = [
     "group": "comm",
     "project_types": [
       "fund_shares",
+      "land_development",
       "accounting",
       "billing",
       "construction",
       "payroll_pf"
     ]
   },
-  {"key": "payment_reminders", "label": "Payment reminders", "group": "comm", "project_types": ["fund_shares", "billing"]},
+  {"key": "payment_reminders", "label": "Payment reminders", "group": "comm", "project_types": ["fund_shares", "land_development", "billing"]},
   {
     "key": "polls",
     "label": "Polls & voting",
     "group": "comm",
     "project_types": [
       "fund_shares",
+      "land_development",
       "accounting",
       "billing",
       "construction",
@@ -126,6 +136,7 @@ export const menuAccessCatalog = [
     "group": "comm",
     "project_types": [
       "fund_shares",
+      "land_development",
       "accounting",
       "billing",
       "construction"
@@ -137,6 +148,7 @@ export const menuAccessCatalog = [
     "group": "money",
     "project_types": [
       "fund_shares",
+      "land_development",
       "accounting",
       "billing",
       "construction",
@@ -149,7 +161,8 @@ export const menuAccessCatalog = [
     "label": "Sales & inventory",
     "group": "money",
     "project_types": [
-      "fund_shares"
+      "fund_shares",
+      "land_development"
     ]
   },
   {
@@ -158,6 +171,7 @@ export const menuAccessCatalog = [
     "group": "setup",
     "project_types": [
       "fund_shares",
+      "land_development",
       "accounting",
       "billing",
       "construction"
@@ -506,6 +520,7 @@ export const menuAccessCatalog = [
     "group": "setup",
     "project_types": [
       "fund_shares",
+      "land_development",
       "accounting",
       "billing",
       "construction",
@@ -518,7 +533,8 @@ export const menuAccessCatalog = [
     "label": "Deposits & approvals",
     "group": "money",
     "project_types": [
-      "fund_shares"
+      "fund_shares",
+      "land_development"
     ],
     "read_only": false
   },
@@ -528,6 +544,7 @@ export const menuAccessCatalog = [
     "group": "setup",
     "project_types": [
       "fund_shares",
+      "land_development",
       "accounting",
       "billing",
       "construction",
@@ -670,6 +687,10 @@ export const menuAccessCatalog = [
     "institute"
   ]
 },
+{"key": "land_project", "label": "Land project", "group": "money", "project_types": ["land_development"]},
+{"key": "land_calls", "label": "Contribution calls", "group": "money", "project_types": ["land_development"]},
+{"key": "land_sales", "label": "Share sales", "group": "money", "project_types": ["land_development"]},
+{"key": "land_documents", "label": "Project documents", "group": "setup", "project_types": ["land_development"]},
 {"key": "institute_setup", "label": "Get started", "group": "people", "project_types": ["institute"]},
 {"key": "institute_groups", "label": "Classes / courses", "group": "people", "project_types": ["institute"]},
 {"key": "institute_subjects", "label": "Subjects / modules", "group": "people", "project_types": ["institute"]},

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { prisma } from "../../core/prisma/client.js";
 import { ApiError, badRequest, serviceUnavailable } from "../../core/http/api-error.js";
 import { createOtp, issueOtp, smsOtpContact } from "./auth.service.js";
+import { isDemoEmail } from "./demo-account.js";
 import { BULKSMSBD_DAILY_SCOPE, bulkSmsBdConfig, isBangladeshiMobile, sendBulkSmsBdOtp } from "./bulksmsbd.js";
 
 export const SMS_DAILY_LIMIT = 2;
@@ -151,6 +152,8 @@ export async function requestLoginOtp(input: {
 /** Email OTPs work for existing accounts and unregistered addresses alike. */
 export async function requestEmailOtp(email: string) {
   const normalized = email.trim().toLowerCase();
+  // The demo account signs in with DEMO_ACCOUNT_OTP; nothing is generated or emailed.
+  if (isDemoEmail(normalized)) return { sent: true, delivery: "email" as const, emailed: true };
   const otp = await issueOtp(`email:${normalized}`, normalized);
   if (!otp.emailed) throw serviceUnavailable("Could not deliver the email code. Please try again later.");
   return { sent: true, delivery: "email" as const, emailed: otp.emailed };

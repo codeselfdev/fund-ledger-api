@@ -1,5 +1,6 @@
 import type { Prisma } from "@prisma/client";
 import { nanoid } from "nanoid";
+import { usesFundEngine } from "./project-types.js";
 
 export const DEFAULT_MEMBER_DOCUMENT_TITLES = [
   "Identity card",
@@ -14,7 +15,7 @@ export const DEFAULT_MEMBER_DOCUMENT_TITLES = [
 export function withDefaultMemberDocumentTitles(contact: unknown, projectType: string): Prisma.InputJsonObject {
   const base = contact && typeof contact === "object" && !Array.isArray(contact)
     ? contact as Prisma.InputJsonObject : {};
-  if (projectType !== "fund_shares" || Object.prototype.hasOwnProperty.call(base, "member_document_titles")) return base;
+  if (!usesFundEngine(projectType) || Object.prototype.hasOwnProperty.call(base, "member_document_titles")) return base;
   const now = new Date().toISOString();
   return {
     ...base,
@@ -25,7 +26,7 @@ export function withDefaultMemberDocumentTitles(contact: unknown, projectType: s
 }
 
 export async function seedMemberDocumentTitles(tx: Prisma.TransactionClient, tenantId: string, projectType: string) {
-  if (projectType !== "fund_shares") return;
+  if (!usesFundEngine(projectType)) return;
   const tenant = await tx.tenant.findUniqueOrThrow({
     where: { id: tenantId }, select: { contact: true, updatedAt: true }
   });

@@ -11,6 +11,7 @@ import { requireProject, requireRoles } from "../../core/security/auth.middlewar
 import { validateBody, validateParams } from "../../core/validation/validate.js";
 import { fromInput, ruleSchema, settingsSchema } from "./reminders.policy.js";
 import { assertSendLimit, ensureReminderSetup, loadRules, reminderOverview, reminderPreview, reminderProject, rulePayload } from "./reminders.service.js";
+import { usesFundEngine } from "../../core/projects/project-types.js";
 
 /** Owners and admins decide when members/customers with unpaid dues are reminded; accountants can view. */
 const router = Router();
@@ -27,7 +28,7 @@ router.put("/payment-reminders/settings", requireProject, write, validateBody(se
   const { userId, ...scope } = scopeOf(req), body = settingsSchema.parse(req.body);
   const project = await reminderProject(scope);
   const { settings: before } = await ensureReminderSetup(scope);
-  if (body.pause_for_promises !== undefined && project.projectType !== "fund_shares") delete body.pause_for_promises;
+  if (body.pause_for_promises !== undefined && !usesFundEngine(project.projectType)) delete body.pause_for_promises;
   const after = await prisma.paymentReminderSettings.update({ where: { projectId: scope.projectId }, data: {
     ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
     ...(body.preferred_time ? { preferredTime: body.preferred_time } : {}),

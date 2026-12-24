@@ -1,4 +1,5 @@
 import type { Role } from "@prisma/client";
+import type { ProjectTypeKey } from "../projects/project-types.js";
 
 const priority: Role[] = ["owner", "admin", "accountant", "approver", "auditor", "cashier", "teacher", "employee", "member"];
 
@@ -15,7 +16,7 @@ interface ProjectMembershipRow {
   customRoleId?: string | null;
   customRole?: { id: string; name: string; description: string; permissions: unknown; revision: number } | null;
   memberId: string | null;
-  project: { name: string; projectType: "fund_shares" | "accounting" | "billing" | "construction" | "payroll_pf" | "institute"; isActive: boolean };
+  project: { name: string; projectType: ProjectTypeKey; isActive: boolean };
 }
 
 /** One access entry per project, retaining all assigned roles and only explicit member links. */

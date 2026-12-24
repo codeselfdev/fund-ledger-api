@@ -1,9 +1,12 @@
+import { landDevelopmentEnabled, PROJECT_TYPES } from "./project-types.js";
 import { constructionMenuKeys } from "../../modules/construction/construction.menu.js";
 import { billingMenuKeys } from "../../modules/billing/billing.menu.js";
 import { z } from "zod";
 import { prisma } from "../prisma/client.js";
 
-export const projectTypeSchema = z.enum(["fund_shares", "accounting", "billing", "construction", "payroll_pf", "institute"]).refine(type => type !== "institute" || process.env.INSTITUTE_ENABLED === "true", "Institute is not enabled");
+export const projectTypeSchema = z.enum(PROJECT_TYPES)
+  .refine(type => type !== "institute" || process.env.INSTITUTE_ENABLED === "true", "Institute is not enabled")
+  .refine(type => type !== "land_development" || landDevelopmentEnabled(), "Land development is not enabled");
 export const memberShortcutKeys = ["members", "ledger", "expenses", "income"] as const;
 export const accountantShortcutKeys = ["members", "expenses", "ledger", "commerce", "approvals", "pending_expenses", "accounts", "income", ...billingMenuKeys, ...constructionMenuKeys] as const;
 const unique = (items: string[]) => new Set(items).size === items.length;

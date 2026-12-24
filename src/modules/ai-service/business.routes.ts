@@ -24,7 +24,7 @@ const hash=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('h
 const today=()=>new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Dhaka'});
 router.use(requireRoles('owner','admin','accountant'),asyncHandler(async(req,_res,next)=>{
  const a=requireProjectContext(req),p=await prisma.project.findFirst({where:{id:a.projectId,tenantId:a.tenantId,isActive:true}});
- if(!p||!['fund_shares','accounting','billing','construction'].includes(p.projectType))throw forbidden('Choose an active supported project.');
+ if(!p||!['fund_shares','land_development','accounting','billing','construction'].includes(p.projectType))throw forbidden('Choose an active supported project.');
  const sharedExpense=req.method==='GET'&&['/expense-snapshot','/financial-summary'].includes(req.path)||req.method==='POST'&&req.path==='/actions'&&req.body?.operation==='create_expense_draft';
  if(p.projectType!=='accounting'&&!sharedExpense)throw forbidden('These tools belong to the active Accounting project.');
  const t=await prisma.tenant.findUniqueOrThrow({where:{id:a.tenantId},select:{ subscription: true, currency:true}});

@@ -21,6 +21,8 @@
     "billing:prod": "node dist/scripts/subscription-billing.js",
     "trials:extend": "tsx src/scripts/extend-trials.ts",
     "trials:extend:prod": "node dist/scripts/extend-trials.js",
+    "demo:seed": "tsx src/scripts/seed-presentation-demo.ts",
+    "demo:seed:prod": "node dist/scripts/seed-presentation-demo.js",
     "construction:migration:recover": "node scripts/recover-construction-migration.mjs",
     "whatsapp:check": "node scripts/check-whatsapp.mjs",
     "sms:check": "node scripts/check-bulksmsbd.mjs",

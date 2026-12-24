@@ -29,6 +29,7 @@ import { hasDelegatedPayerAccess } from "../../core/security/deposit-delegate.se
 import { summarizeProjectMemberships } from "../../core/security/project-access.js";
 
 import { completeAccountSelection, createAccountSelection } from "./account-selection.service.js";
+import { projectTypeSchema } from "../../core/projects/project-settings.js";
 
 const router = Router();
 router.use('/profile', authenticateAccount, userProfileRouter);
@@ -73,7 +74,7 @@ const googleCompleteSchema = z.object({
 });
 
 const googleSignupSchema = z.object({
-  project_type: z.enum(["fund_shares", "accounting", "billing", "construction", "payroll_pf", "institute"]).refine(type => type !== "institute" || process.env.INSTITUTE_ENABLED === "true", "Institute is not enabled").default("fund_shares"),
+  project_type: projectTypeSchema.default("fund_shares"),
   owner_is_member: z.boolean().default(false),
   ticket: z.string().min(8),
   org_name: z.string().min(2).max(120),

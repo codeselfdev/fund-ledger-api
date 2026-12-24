@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { saveSubscription } from "../../core/subscription/subscription.repository.js";
 import { tenantAccounts } from "../../core/identity/tenant-accounts.js";
 import { projectApprovalFlowRouter } from './project-approval-flow.routes.js';
@@ -38,6 +39,9 @@ import {
 } from "../../core/invitations/project-invitation.service.js";
 
 import { projectTypeSchema, portalSettingsSchema, normalizePortalSettings } from "../../core/projects/project-settings.js";
+import { landSettings, landSettingsSchema } from "../land/land.policy.js";
+import { seedLandStages } from "../land/land.service.js";
+import { usesFundEngine } from "../../core/projects/project-types.js";
 
 const projectsRouter = Router();
 const invitationsRouter = Router();
@@ -47,6 +51,7 @@ projectsRouter.use("/:id/approval-flow", requireActiveSubscription, validatePara
 const createProjectSchema = z.object({
   project_type: projectTypeSchema.default("fund_shares"),
   institute_settings: instituteSettingsSchema.optional(),
+  land_settings: landSettingsSchema.optional(),
   owner_is_member: z.boolean().default(false),
   organization_name: z.string().trim().min(2).max(150),
   name: z.string().min(2),
@@ -56,8 +61,8 @@ const createProjectSchema = z.object({
 });
 
 const requireFundShares = <T extends z.AnyZodObject>(schema: T) => schema.refine(
-  value => value.project_type !== "fund_shares" || value.total_shares !== undefined,
-  { message: "Total shares are required for Fund / Shares projects", path: ["total_shares"] }
+  value => !usesFundEngine(value.project_type) || value.total_shares !== undefined,
+  { message: "Total shares are required for Fund / Shares and Land development projects", path: ["total_shares"] }
 );
 
 const updateProjectSchema = z.object({
@@ -112,6 +117,7 @@ projectsRouter.get("/", requireRoles("any"), asyncHandler(async (req, res) => {
     return {
       ...access, tenant_name: project.tenant?.name ?? null, ...(project.projectType === "billing" ? { billing_menus: billingMenus(access.roles) } : {}), ...(project.projectType === "construction" ? { construction_menus: constructionMenus(access.roles) } : {}), name: project.name, address: project.address, total_shares: project.totalShares,
       institute_settings: project.projectType === "institute" ? instituteSettings(project.instituteSettings) : undefined,
+      land_settings: project.projectType === "land_development" ? landSettings(project.landSettings) : undefined,
     portal_settings: normalizePortalSettings(project.portalSettings, project.projectType),
       logo_file_id: project.logoFileId, logo_url: project.logoFileId ? `/v1/projects/${project.id}/logo` : null,
       is_active: project.isActive,
@@ -146,6 +152,7 @@ projectsRouter.post("/owned-organization", requireRoles("any"), validateBody(req
         totalShares: body.total_shares ?? 1,
         projectType: body.project_type,
         ...(body.project_type === "institute" ? { instituteSettings: instituteSettings(body.institute_settings) } : {}),
+        ...(body.project_type === "land_development" ? { landSettings: landSettings(body.land_settings) as Prisma.InputJsonValue } : {}),
         penaltyPolicy: body.penalty_policy,
         address: body.address
       }
@@ -160,7 +167,8 @@ projectsRouter.post("/owned-organization", requireRoles("any"), validateBody(req
       }
     });
 
-    const member = body.owner_is_member && ["fund_shares", "construction"].includes(body.project_type) ? await ensureUserProjectMember(tx, {
+    if (body.project_type === "land_development") await seedLandStages(tx, { tenantId: createdProject.tenantId, projectId: createdProject.id });
+    const member = body.owner_is_member && ["fund_shares", "land_development", "construction"].includes(body.project_type) ? await ensureUserProjectMember(tx, {
       tenantId: tenant.id,
       projectId: createdProject.id,
       user: owner,
@@ -218,6 +226,7 @@ projectsRouter.post("/owned-organization", requireRoles("any"), validateBody(req
     ...(result.project.projectType === "billing" ? { billing_menus: billingMenus(["admin"]) } : {}),
     ...(result.project.projectType === "construction" ? { construction_menus: constructionMenus(["admin"]) } : {}),
     institute_settings: result.project.projectType === "institute" ? instituteSettings(result.project.instituteSettings) : undefined,
+    land_settings: result.project.projectType === "land_development" ? landSettings(result.project.landSettings) : undefined,
     portal_settings: normalizePortalSettings(result.project.portalSettings, result.project.projectType),
     logo_file_id: result.project.logoFileId,
     logo_url: logoUrl(result.project.logoFileId)
@@ -242,6 +251,7 @@ projectsRouter.post("/", authenticate, requireActiveSubscription, requireProject
         totalShares: body.total_shares ?? 1,
         projectType: body.project_type,
         ...(body.project_type === "institute" ? { instituteSettings: instituteSettings(body.institute_settings) } : {}),
+        ...(body.project_type === "land_development" ? { landSettings: landSettings(body.land_settings) as Prisma.InputJsonValue } : {}),
         penaltyPolicy: body.penalty_policy,
         address: body.address
       }
@@ -256,7 +266,8 @@ projectsRouter.post("/", authenticate, requireActiveSubscription, requireProject
       }
     });
 
-    const member = body.owner_is_member && ["fund_shares", "construction"].includes(body.project_type) ? await ensureUserProjectMember(tx, {
+    if (body.project_type === "land_development") await seedLandStages(tx, { tenantId: createdProject.tenantId, projectId: createdProject.id });
+    const member = body.owner_is_member && ["fund_shares", "land_development", "construction"].includes(body.project_type) ? await ensureUserProjectMember(tx, {
       tenantId: auth.tenantId,
       projectId: createdProject.id,
       user: actor,
@@ -309,6 +320,7 @@ projectsRouter.post("/", authenticate, requireActiveSubscription, requireProject
     ...(result.project.projectType === "billing" ? { billing_menus: billingMenus(["admin"]) } : {}),
     ...(result.project.projectType === "construction" ? { construction_menus: constructionMenus(["admin"]) } : {}),
     institute_settings: result.project.projectType === "institute" ? instituteSettings(result.project.instituteSettings) : undefined,
+    land_settings: result.project.projectType === "land_development" ? landSettings(result.project.landSettings) : undefined,
     portal_settings: normalizePortalSettings(result.project.portalSettings, result.project.projectType),
     logo_file_id: result.project.logoFileId,
     logo_url: logoUrl(result.project.logoFileId)
@@ -380,6 +392,7 @@ projectsRouter.get("/:id", requireActiveSubscription, validateParams(idParamSche
     ...(project.projectType === "billing" ? { billing_menus: billingMenus(roles) } : {}),
     ...(project.projectType === "construction" ? { construction_menus: constructionMenus(roles) } : {}),
     institute_settings: project.projectType === "institute" ? instituteSettings(project.instituteSettings) : undefined,
+    land_settings: project.projectType === "land_development" ? landSettings(project.landSettings) : undefined,
     portal_settings: normalizePortalSettings(project.portalSettings, project.projectType),
     assigned_shares: assignedShares,
     remaining_shares: Math.max(0, project.totalShares - assignedShares),
@@ -485,6 +498,7 @@ projectsRouter.patch("/:id", requireActiveSubscription, validateParams(idParamSc
     ...(project.projectType === "billing" ? { billing_menus: billingMenus([access.role]) } : {}),
     ...(project.projectType === "construction" ? { construction_menus: constructionMenus([access.role]) } : {}),
     institute_settings: project.projectType === "institute" ? instituteSettings(project.instituteSettings) : undefined,
+    land_settings: project.projectType === "land_development" ? landSettings(project.landSettings) : undefined,
     portal_settings: normalizePortalSettings(project.portalSettings, project.projectType),
     logo_file_id: project.logoFileId,
     logo_url: logoUrl(project.logoFileId),

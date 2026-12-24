@@ -7,6 +7,7 @@ import { ok } from '../../core/http/response.js';
 import { requireAuthContext } from '../../core/security/auth.context.js';
 import { validateBody } from '../../core/validation/validate.js';
 import { writeAudit } from '../../core/audit/audit.service.js';
+import { usesFundEngine } from "../../core/projects/project-types.js";
 
 const mode = z.enum(['accountant_only', 'accountant_and_approver']);
 export const approvalFlowSchema = z.object({ income: mode, expense: mode }).strict();
@@ -28,7 +29,7 @@ projectApprovalFlowRouter.use(asyncHandler(async (req, _res, next) => {
   if (!access) throw forbidden();
   const project = await prisma.project.findFirst({ where: { id: projectId, tenantId: auth.tenantId, isActive: true } });
   if (!project) throw notFound('Project not found');
-  if (project.projectType !== 'fund_shares') throw badRequest('These approval rules belong to Fund / Shares projects');
+  if (!usesFundEngine(project.projectType)) throw badRequest('These approval rules belong to Fund / Shares and Land development projects');
   next();
 }));
 

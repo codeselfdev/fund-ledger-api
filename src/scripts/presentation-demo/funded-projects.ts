@@ -1,0 +1,163 @@
+/** The three member-funded projects: a community building fund, a construction site and a land purchase. */
+import { addDays, addMonths, date, json, keys, weekday, type DemoContext } from "./core.js";
+import { buildMemberLedger, community, recordExpense, recordIncome } from "./member-ledger.js";
+import { DEFAULT_LAND_STAGES } from "../../modules/land/land.policy.js";
+import { drawSlip } from "./slips.js";
+
+export function fundShares(ctx: DemoContext) {
+  const bank = ctx.account("Shapla Heights Project Account", "bank", true).id, cash = ctx.account("Cash in hand", "cash").id;
+  const { dueDates } = buildMemberLedger(ctx, {
+    unit: 250_000, bankId: bank, cashId: cash, walletLimit: 0, payee: "Shapla Heights Project Account",
+    installments: ["1st Installment · Land and piling", "2nd Installment · Foundation", "3rd Installment · Ground floor structure", "4th Installment · 1st to 3rd floor slab", "5th Installment · 4th to 6th floor slab", "6th Installment · Brickwork and roof"],
+  });
+  const after = (i: number, days: number) => addDays(dueDates[i]!, days);
+  const costs: Array<[string, number, number, number, string, string, "materials" | "construction" | "professional" | "services" | "survey"]> = [
+    ["Soil test, 6 bore holes", 185_000, 0, 6, "Terra Soil Lab", "Survey and design", "survey"], ["Architectural and structural design", 950_000, 0, 9, "Nokshaghor Architects", "Survey and design", "professional"],
+    ["Cast-in-situ piling, 42 piles", 4_350_000, 0, 16, "Padma Foundation Works", "Foundation", "construction"], ["MS rod 60 grade, 24 ton", 2_280_000, 0, 20, "Meghna Steel House", "Building materials", "materials"],
+    ["Pile cap and grade beam", 3_100_000, 1, 8, "Padma Foundation Works", "Foundation", "construction"], ["Cement, 3,200 bags", 1_760_000, 1, 12, "Shitol Cement Dealer", "Building materials", "materials"], ["Stone chips and Sylhet sand", 1_420_000, 1, 15, "Jamuna Aggregates", "Building materials", "materials"], ["Underground water reservoir", 1_150_000, 1, 19, "Padma Foundation Works", "Foundation", "construction"],
+    ["Ground floor column and slab casting", 2_650_000, 2, 9, "Rahman Builders (demo)", "Structure", "construction"], ["MS rod 60 grade, 31 ton", 2_945_000, 2, 12, "Meghna Steel House", "Building materials", "materials"], ["Ready-mix concrete, 260 cum", 2_860_000, 2, 17, "Dhaka Readymix (demo)", "Building materials", "materials"],
+    ["1st to 3rd floor slab labour", 3_250_000, 3, 8, "Rahman Builders (demo)", "Structure", "construction"], ["Cement, 4,000 bags", 2_200_000, 3, 11, "Shitol Cement Dealer", "Building materials", "materials"], ["Shuttering and scaffolding rent", 860_000, 3, 18, "Bandhan Scaffolding", "Structure", "services"], ["MS rod 60 grade, 26 ton", 2_470_000, 3, 20, "Meghna Steel House", "Building materials", "materials"],
+    ["4th to 6th floor slab labour", 3_400_000, 4, 6, "Rahman Builders (demo)", "Structure", "construction"], ["Ready-mix concrete, 240 cum", 2_640_000, 4, 9, "Dhaka Readymix (demo)", "Building materials", "materials"], ["First class bricks, 90,000 pcs", 1_170_000, 4, 13, "Turag Bricks", "Building materials", "materials"],
+  ];
+  for (const [title, amount, i, days, vendor, category, kind] of costs) recordExpense(ctx, { title, amount, day: after(i, days), vendor, category, kind, accountId: bank });
+  for (let i = 0; i < 5; i++) {
+    recordExpense(ctx, { title: "Site guard and caretaker wages", amount: 46_000, day: after(i, 18), vendor: "Site staff", category: "Site running cost", kind: "services", accountId: cash });
+    recordExpense(ctx, { title: "Electricity, water and site office", amount: 18_500 + i * 1_250, day: after(i, 19), vendor: "Utility bills", category: "Site running cost", kind: "services", accountId: cash });
+  }
+  recordExpense(ctx, { title: "Lift booking money, 8 passenger", amount: 1_200_000, day: addDays(ctx.today, -3), vendor: "Skyline Elevators (demo)", category: "Lift and generator", kind: "services", accountId: bank, status: "approved" });
+  recordExpense(ctx, { title: "PVC conduit and wiring, floors 1 to 3", amount: 485_000, day: addDays(ctx.today, -1), vendor: "Alo Electric Store", category: "Electrical", kind: "materials", accountId: bank, status: "pending" });
+  recordExpense(ctx, { title: "Plumbing pipes and fittings", amount: 362_000, day: ctx.today, vendor: "Jolchobi Sanitary", category: "Plumbing", kind: "materials", accountId: bank, status: "pending" });
+  for (const i of [2, 4]) recordIncome(ctx, { source: "Bank profit", description: "Profit on project account", amount: i === 2 ? 64_300 : 71_850, day: after(i, 10), accountId: bank });
+  recordIncome(ctx, { source: "Scrap sale", description: "Rod offcuts and empty cement bags", amount: 38_500, day: after(4, 15), accountId: cash });
+  community(ctx, {
+    notices: [["6th installment is open", "Please pay the 6th installment before the due date. Cheques go to Shapla Heights Project Account."], ["6th floor slab completed", "The 6th floor slab was cast on schedule. Curing continues for 21 days."]],
+    meeting: ["Quarterly owners' meeting", "Progress report, accounts for the quarter, lift selection and any other business", "Site office, Shapla Heights"],
+    poll: ["Which lift should we install?", "One vote per member. The committee will follow the majority.", "8 passenger, Korea", "8 passenger, Italy", "10 passenger, China"],
+  });
+  return { totalShares: 42 };
+}
+
+export function construction(ctx: DemoContext) {
+  const { rows, scope, people, today } = ctx;
+  const bank = ctx.account("Sunrise Heights Site Account", "bank", true).id, cash = ctx.account("Site cash", "cash").id;
+  const { dueDates } = buildMemberLedger(ctx, {
+    unit: 200_000, bankId: bank, cashId: cash, walletLimit: 0, payee: "Sunrise Heights Site Account",
+    installments: ["1st Installment · Booking and piling", "2nd Installment · Foundation", "3rd Installment · RCC frame, lower floors", "4th Installment · RCC frame, upper floors", "5th Installment · Brickwork and MEP", "6th Installment · Finishing work"],
+  });
+  const after = (i: number, days: number) => addDays(dueDates[i]!, days), begin = after(0, 4);
+  // name, budget, still to spend, planned start/end as month offsets, status
+  const phaseData = [["Foundation", 9_200_000, 0, 0, 2, "completed"], ["Structure (RCC frame)", 21_500_000, 5_600_000, 1, 6, "active"], ["Brickwork & plaster", 8_600_000, 4_500_000, 3, 8, "active"], ["Electrical & plumbing", 9_400_000, 5_000_000, 4, 10, "active"], ["Finishing", 9_300_000, 6_800_000, 5, 13, "active"]] as const;
+  const heads = phaseData.map(([name, budget, forecast, from, to, status], i) => {
+    const plannedStart = addMonths(begin, from), plannedEnd = addMonths(begin, to), created = ctx.at(addDays(begin, -5), `10:0${i}`);
+    const phase = rows.add("constructionPhase", { ...scope, name, plannedStart: date(plannedStart), plannedEnd: date(plannedEnd), actualStart: date(plannedStart < today ? plannedStart : addDays(today, -10)), actualEnd: status === "completed" ? date(addDays(plannedEnd, 6)) : null, status, responsibleUserId: people.approver, ...keys({ name }), createdById: people.accountant, createdAt: created });
+    return rows.add("constructionCostHead", { ...scope, name, phase: name, phaseId: phase.id, category: "materials", budget, revisedBudget: budget, forecastRemaining: forecast, status: "approved", createdById: people.accountant, decidedById: people.owner, createdAt: created });
+  });
+  const costs: Array<[string, number, number, number, number, string]> = [ // title, head, amount, installment, days after its due date, supplier
+    ["Piling and excavation", 0, 4_600_000, 0, 14, "Padma Foundation Works"], ["Mat foundation concrete", 0, 4_450_000, 1, 12, "Dhaka Readymix (demo)"], ["MS rod for frame, 35 ton", 1, 3_400_000, 2, 10, "Meghna Steel House"],
+    ["Bricks, first lot", 2, 2_300_000, 3, 11, "Turag Bricks"], ["Bricks and plaster sand", 2, 1_800_000, 3, 17, "Turag Bricks"], ["Main electrical line and pipes", 3, 1_300_000, 4, 8, "Alo Electric Store"], ["Sample flat finishing", 4, 1_650_000, 4, 13, "Nur Tiles & Finishes"],
+  ];
+  for (const [title, h, amount, i, days, vendor] of costs) {
+    const expense = recordExpense(ctx, { title, amount, day: after(i, days), vendor, category: heads[h]!.name, kind: "construction", accountId: bank });
+    rows.add("constructionCostAllocation", { ...scope, expenseId: expense.id, costHeadId: heads[h]!.id, amount, ...keys({ title }), createdById: people.accountant });
+  }
+  const contracts = ([
+    ["Rahman Builders", "RCC frame", 18_000_000, 1, [[2_750_000, 1, 0], [3_600_000, 2, 0], [2_700_000, 3, 0], [3_350_000, 4, 850_000]]],
+    ["Delta Electric & Plumbing", "MEP works", 6_200_000, 3, [[900_000, 3, 0], [1_000_000, 4, 255_000]]],
+    ["Nur Tiles & Finishes", "Floor and wall tiling", 3_100_000, 4, [[400_000, 4, 0]]],
+  ] as Array<[string, string, number, number, Array<[number, number, number]>]>).map(([name, title, amount, h, bills]) => {
+    const contractor = rows.add("constructionContractor", { ...scope, name, address: "Dhaka (demo)" });
+    const contract = rows.add("constructionContract", { ...scope, contractorId: contractor.id, costHeadId: heads[h]!.id, title, amount, revisedAmount: amount, retentionBps: 500, certifiedAmount: 0, retentionHeld: 0, ...keys({ title }), createdById: people.accountant, createdAt: ctx.at(after(0, 10)) });
+    for (const [certified, i, unpaid] of bills) {
+      const day = after(i, 16), retention = certified * 0.05, net = certified - retention, previous = contract.certifiedAmount!;
+      const bill = rows.add("constructionRunningBill", { ...scope, contractId: contract.id, cumulativeCertified: previous + certified, previousCertified: previous, currentCertified: certified, retention, advanceRecovery: 0, netPayable: net, paidAmount: net - unpaid, billDate: date(day), status: "approved", note: `Work measured on ${day}`, createdById: people.accountant, decidedById: people.owner, decidedAt: ctx.at(day), ...keys({ title, i }), createdAt: ctx.at(day) });
+      contract.certifiedAmount = previous + certified; contract.retentionHeld! += retention;
+      const payment = rows.add("constructionPayment", { ...scope, kind: "running_bill", runningBillId: bill.id, accountId: bank, amount: net - unpaid, paymentDate: date(addDays(day, 1)), reference: "Demo cheque payment", ...keys({ title, i, pay: 1 }), createdById: people.accountant, createdAt: ctx.at(addDays(day, 1)) });
+      ctx.move({ accountId: bank, direction: "money_out", amount: net - unpaid, at: ctx.at(addDays(day, 1), "14:00"), referenceType: "construction_running_bill", referenceId: payment.id, description: `Running bill · ${name}`, by: people.accountant, occurredOn: date(addDays(day, 1)) });
+    }
+    return contract;
+  });
+  // Waiting for review: one of each kind.
+  const rcc = contracts[0]!;
+  rows.add("constructionRunningBill", { ...scope, contractId: rcc.id, cumulativeCertified: rcc.certifiedAmount! + 900_000, previousCertified: rcc.certifiedAmount!, currentCertified: 900_000, retention: 45_000, advanceRecovery: 0, netPayable: 855_000, billDate: date(addDays(today, -1)), note: "7th floor slab, bill for approval", createdById: people.accountant, ...keys({ pending: "bill" }), createdAt: ctx.at(addDays(today, -1)) });
+  rows.add("constructionChangeOrder", { ...scope, costHeadId: heads[4]!.id, budgetChange: 460_000, contractChange: 0, reason: "Roof waterproofing added", createdById: people.accountant, ...keys({ pending: "change" }), createdAt: ctx.at(addDays(today, -2)) });
+
+  const store = rows.add("inventoryLocation", { ...scope, name: "Main store", isDefault: true });
+  const materials = ([["Cement", "bags", 560, 1180, 50, 318, 200, 1], ["Bricks", "pcs", 14, 48_000, 2_900, 11_600, 500, 2], ["MS Rod 16mm", "kg", 98, 38_500, 700, 4_200, 300, 1], ["Sand", "cft", 60, 4_200, 290, 880, 800, 2], ["Floor tiles", "sft", 150, 2_600, 210, 400, 500, 4]] as const).map(([name, unit, rate, used, wasted, left, allowance, h]) => {
+    const item = rows.add("inventoryItem", { ...scope, name, unit, costPrice: rate, quantity: left, reorderLevel: Math.round(left / 2) }), opened = ctx.at(after(1, 5));
+    rows.add("stockMovement", { ...scope, itemId: item.id, locationId: store.id, type: "adjustment_increase", quantity: used + wasted + left, quantityAfter: used + wasted + left, referenceType: "opening_stock", referenceId: item.id, reason: "Opening stock", createdById: people.accountant, createdAt: opened });
+    const boq = rows.add("constructionBoq", { ...scope, costHeadId: heads[h]!.id, name, unit, quantity: used + wasted + left, rate, estimated: (used + wasted + left) * rate });
+    rows.add("constructionWasteLimit", { ...scope, itemId: item.id, allowanceBps: allowance });
+    let balance = used + wasted + left;
+    for (const [kind, quantity, reason] of [["consume", used, "Used on site"], ["waste", wasted, name === "Cement" ? "Rain damage" : name === "Bricks" ? "Breakage" : "Cutting loss"]] as const) {
+      balance -= quantity;
+      const entry = rows.add("constructionMaterialEntry", { ...scope, itemId: item.id, boqId: boq.id, kind, quantity, unitRate: rate, entryDate: date(addDays(today, -6)), reason, ...keys({ name, kind }), createdById: people.accountant });
+      rows.add("stockMovement", { ...scope, itemId: item.id, locationId: store.id, type: "adjustment_decrease", quantity: -quantity, quantityAfter: balance, referenceType: `construction_${kind}`, referenceId: entry.id, reason, createdById: people.accountant, createdAt: ctx.at(addDays(today, -6), kind === "consume" ? "12:00" : "12:10") });
+    }
+    return { item, boq };
+  });
+  const cement = rows.add("vendor", { ...scope, name: "Shitol Cement Dealer", address: "Dhaka (demo)", notes: "Fictional supplier" });
+  rows.add("constructionSupplierBill", { ...scope, vendorId: cement.id, costHeadId: heads[1]!.id, boqId: materials[0]!.boq.id, number: "SC-600", description: "600 bags of cement", amount: 336_000, billDate: date(addDays(today, -1)), createdById: people.accountant, ...keys({ pending: "supplier" }) });
+
+  const crew = [["Mason", 8, 950], ["Helper", 14, 650], ["Rod binder", 6, 900], ["Shuttering carpenter", 4, 900], ["Electrician", 2, 1_100]] as const;
+  const notes = ["7th floor shuttering finished", "Rod binding, 7th floor slab", "Level 5 brickwork", "Slab casting, half the floor", "Curing and level 5 plaster"];
+  let logged = 0;
+  for (let back = 9; back >= 1 && logged < 5; back--) {
+    const day = addDays(today, -back);
+    if (weekday(day) === 5) continue; // Friday off
+    const labor = crew.map(([role, workers, rate], i) => ({ role, workers: workers - (logged + i) % 2, rate, cost_head_id: heads[role === "Electrician" ? 3 : 1]!.id }));
+    const laborIds = labor.map(l => rows.add("constructionLaborEntry", { ...scope, costHeadId: l.cost_head_id, workerName: `${l.role} crew`, workDate: date(day), units: l.workers, rate: l.rate, amount: l.workers * l.rate, status: "approved", createdById: people.accountant, decidedById: people.owner, decidedAt: ctx.at(day, "19:00"), ...keys({ day, l }), createdAt: ctx.at(day, "18:00") }).id);
+    rows.add("constructionSiteLog", { ...scope, workDate: date(day), content: json({ labor, materials: [], expense_ids: [], photo_ids: [], note: notes[logged] }), status: "approved", laborIds, createdById: people.accountant, decidedById: people.owner, submittedAt: ctx.at(day, "18:00"), decidedAt: ctx.at(day, "19:00"), createdAt: ctx.at(day, "17:30") });
+    logged++;
+  }
+  const small = ([["Truck rent, sand", 3_500], ["Mixer machine fuel", 1_800], ["Tea and snacks for crew", 900]] as const).map(([title, amount]) => recordExpense(ctx, { title, amount, day: today, vendor: "Site staff", category: "Site running cost", kind: "construction", accountId: cash, status: "pending" }).id);
+  rows.add("constructionSiteLog", { ...scope, workDate: date(today), status: "draft", createdById: people.accountant, content: json({ labor: crew.map(([role, workers, rate]) => ({ role, workers, rate, cost_head_id: heads[1]!.id })), materials: [{ item_id: materials[0]!.item.id, boq_id: materials[0]!.boq.id, quantity: 42 }, { item_id: materials[2]!.item.id, boq_id: materials[2]!.boq.id, quantity: 650 }], expense_ids: small, photo_ids: [], note: "7th floor slab casting and level 5 brickwork" }) });
+  community(ctx, {
+    notices: [["7th floor casting this week", "Please keep children away from the site during casting hours."]], meeting: ["Site visit with the engineer", "Walk the 5th to 7th floor, check brickwork quality and approve tile samples", "Sunrise Heights, gate 1"],
+    poll: ["Tile colour for the common areas", "Samples are on display at the site office.", "Off-white", "Light grey"],
+  });
+  return { totalShares: 42, stockManagementEnabled: true, constructionSettings: { building: "Sunrise Heights", site: "Bashundhara R/A, Dhaka (demo)", start_date: begin, end_date: addMonths(begin, 21), financial_target: 58_000_000, total_shares: 42, note: "Fictional project for demonstration." } };
+}
+
+export function landDevelopment(ctx: DemoContext) {
+  const { rows, scope, people, today } = ctx;
+  const bank = ctx.account("Meghna Green Land Account", "bank", true).id, cash = ctx.account("Cash in hand", "cash").id;
+  const { dueDates, schedules } = buildMemberLedger(ctx, {
+    unit: 50_000, bankId: bank, cashId: cash, walletLimit: 50_000, payee: "Meghna Green Land Account",
+    installments: ["1st call · Land booking", "2nd call · Boundary and survey", "3rd call · Land price and concept plan", "4th call · Design and drawings", "5th call · Registration and legal", "6th call · Balance to land seller"],
+  });
+  const after = (i: number, days: number) => addDays(dueDates[i]!, days);
+  const budgets = [1_500_000, 900_000, 250_000, 300_000, 700_000, 450_000, 600_000, 1_200_000, 200_000, 12_500_000, 0];
+  const done = 5, stages = DEFAULT_LAND_STAGES.map((stage, i) => rows.add("landStage", {
+    ...scope, key: stage.key, title: stage.title, sortOrder: (i + 1) * 10, budget: budgets[i]!, status: i < done ? "done" : i < 10 ? "in_progress" : "not_started",
+    startedOn: i < 10 ? date(after(Math.min(i, 4), 2)) : null, completedOn: i < done ? date(after(Math.min(i, 4), 18) < today ? after(Math.min(i, 4), 18) : today) : null,
+  }));
+  schedules.forEach((s, i) => rows.add("landLink", { ...scope, entryType: "schedule", entryId: s.id, stageId: stages[[0, 1, 3, 4, 7, 9][i]!]!.id, purpose: "contribution", splitMethod: "ownership", createdById: people.owner }));
+  const costs: Array<[string, number, number, number, number, string, boolean]> = [ // title, amount, installment, days, stage, vendor, land price
+    ["Booking money to land seller", 1_500_000, 0, 10, 0, "Abdul Gafur (land seller, demo)", true], ["Boundary wall, first part", 290_000, 0, 16, 1, "Rahman Builders (demo)", false], ["Digital survey", 85_000, 1, 6, 2, "Terra Soil Lab", false], ["Soil test", 120_000, 1, 9, 2, "Terra Soil Lab", false],
+    ["Land price, 2nd payment", 1_300_000, 1, 14, 9, "Abdul Gafur (land seller, demo)", true], ["Concept plan: market and residence", 250_000, 2, 9, 3, "Nokshaghor Architects", false], ["Land price, 3rd payment", 1_450_000, 2, 15, 9, "Abdul Gafur (land seller, demo)", true],
+    ["Architectural drawings", 340_000, 3, 8, 4, "Nokshaghor Architects", false], ["Land price, 4th payment", 1_350_000, 3, 14, 9, "Abdul Gafur (land seller, demo)", true], ["Lawyer fee and deed search", 180_000, 4, 6, 7, "Ain Sheba Chambers (demo)", false], ["Structural design, first part", 160_000, 4, 11, 5, "Nokshaghor Architects", false], ["Land price, 5th payment", 1_100_000, 4, 15, 9, "Abdul Gafur (land seller, demo)", true],
+  ];
+  for (const [title, amount, i, days, stage, vendor, price] of costs) {
+    const e = recordExpense(ctx, { title, amount, day: after(i, days), vendor, category: price ? "Land price" : "Land development", kind: price ? "services" : "professional", accountId: bank });
+    rows.add("landLink", { ...scope, entryType: "expense", entryId: e.id, stageId: stages[stage]!.id, purpose: price ? "land_price" : "general", createdById: people.accountant });
+  }
+  const pending = recordExpense(ctx, { title: "Plan approval application fee", amount: 145_000, day: addDays(today, -1), vendor: "Approval authority (demo)", category: "Land development", kind: "services", accountId: bank, status: "pending" });
+  rows.add("landLink", { ...scope, entryType: "expense", entryId: pending.id, stageId: stages[6]!.id, purpose: "general", createdById: people.accountant });
+  ([["Shamsul Alam Traders", 3, [600_000, 400_000]], ["Nadia Rahman", 1, [450_000]], ["Green Valley Mart", 2, [300_000]], ["Omar Faruk", 1, [200_000, 100_000]], ["Rupali Fashion House", 2, []]] as Array<[string, number, number[]]>).forEach(([buyerName, shares, payments], n) => {
+    const sold = addDays(today, -26 + n * 4), sale = rows.add("landShareSale", { ...scope, buyerName, shares, pricePerShare: 450_000, totalAmount: shares * 450_000, saleDate: date(sold), note: "Market floor share", createdById: people.accountant, createdAt: ctx.at(sold) });
+    payments.forEach((amount, p) => {
+      const id = recordIncome(ctx, { source: "Share sale", description: `Share sale · ${buyerName}`, amount, day: addDays(sold, 1 + p * 6), accountId: bank });
+      rows.add("landLink", { ...scope, entryType: "income", entryId: id, stageId: stages[8]!.id, purpose: "share_sale", saleId: sale.id, createdById: people.accountant });
+    });
+  });
+  for (const [title, category, stage, i] of [["Sale agreement with land seller", "sale_agreement", 0, 0], ["Mutation khatian copy", "mutation_khatian", 7, 1], ["Digital survey map", "survey_map", 2, 1], ["Soil test report", "soil_test", 2, 1], ["Concept plan, market and residence", "concept_plan", 3, 2], ["Architectural drawings, set A", "architectural_drawing", 4, 3], ["Lawyer's title opinion", "legal", 7, 4]] as const) {
+    const day = after(i, 12) < today ? after(i, 12) : today;
+    const fileId = ctx.attach(`${category}.png`, "land_document", people.accountant, drawSlip({ issuer: "Meghna Green Land", title, subtitle: "Placeholder document", amount: 0, stamp: "SAMPLE · DEMO", rows: [["Project", "Meghna Green Land"], ["Document", title], ["Date", day], ["Mouza", "Char Isapur (fictional)"], ["Dag", "000/00"], ["Status", "On file"]] }), ctx.at(day));
+    rows.add("landDocument", { ...scope, fileId, title, category, stageId: stages[stage]!.id, documentDate: date(day), note: "Placeholder for demonstration", uploadedById: people.accountant, createdAt: ctx.at(day) });
+  }
+  community(ctx, {
+    notices: [["Land registration date", "Registration is planned for next month. Please send your ID copy to the office."]], meeting: ["Members' meeting on the concept plan", "Final concept plan, share sale progress and the balance to the seller", "Community hall, Mohammadpur"],
+    poll: ["How should we use the ground floor?", "The architect needs our decision this month.", "Market", "Parking", "Community hall"],
+  });
+  return { totalShares: 42, landSettings: { land_name: "Meghna Green Land", location: "Sonargaon, Narayanganj (demo)", mouza: "Char Isapur (fictional)", dag_numbers: "000/00", khatian: "000", area: 33, area_unit: "decimal", seller_name: "Abdul Gafur (demo)", agreed_price: 14_000_000, booking_date: after(0, 10), planned_uses: ["market", "residential"], sale_total_shares: 60, sale_price_per_share: 450_000, sale_launch_date: addDays(today, -28) } };
+}

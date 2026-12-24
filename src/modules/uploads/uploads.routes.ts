@@ -67,6 +67,11 @@ router.post("/", requireProject, requireRoles("any"), upload.single("file"), asy
     assertImageUploadSize(req.file);
   }
 
+  if (purpose === "land_document") {
+    const project = await prisma.project.findFirst({ where: { id: auth.projectId, tenantId: auth.tenantId, projectType: "land_development", isActive: true } });
+    if (!project) throw forbidden("Land documents require a Land development project");
+    if (!req.file.mimetype.startsWith("image/") && req.file.mimetype !== "application/pdf") throw badRequest("Attach an image or PDF");
+  }
   if (purpose === "institute_document" && !auth.builtinRoles?.some(role => ["owner", "admin", "teacher"].includes(role))) throw forbidden("Only institute staff can attach documents");
   if (purpose === "project_logo") {
     const canManageProject = auth.roles.includes("owner") || auth.roles.includes("admin");

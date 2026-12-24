@@ -162,3 +162,78 @@ export async function createScheduleWithUnitAmount(input: CreateScheduleWithUnit
 
   return result;
 }
+
+type CreateScheduleWithMemberAmountsInput = {
+  tenantId: string;
+  projectId: string;
+  name: string;
+  dueDate: Date;
+  status: ScheduleStatus;
+  penaltyPolicy?: unknown;
+  createdById: string;
+  /** One due per member. Members with a zero amount get no due. */
+  amounts: Array<{ memberId: string; amount: number }>;
+};
+
+/**
+ * Creates a schedule whose dues have their own amount per member (a land contribution
+ * call). Advance credit is applied exactly as for per-share schedules. The optional
+ * hook runs in the same transaction, so links to the schedule commit together with it.
+ */
+export async function createScheduleWithMemberAmounts(
+  input: CreateScheduleWithMemberAmountsInput,
+  afterCreate?: (tx: Prisma.TransactionClient, schedule: { id: string }) => Promise<void>
+) {
+  const dueStatus = input.dueDate.getTime() > Date.now() ? "upcoming" : "due";
+  const amounts = input.amounts.filter((row) => row.amount > 0);
+  if (amounts.length === 0) throw badRequest("Enter an amount for at least one member");
+  if (new Set(amounts.map((row) => row.memberId)).size !== amounts.length) throw badRequest("Each member can appear only once in a call");
+  if (amounts.some((row) => !Number.isSafeInteger(row.amount))) throw badRequest("Amounts must be whole taka");
+  const totalAmount = amounts.reduce((sum, row) => sum + row.amount, 0);
+  if (totalAmount > 2147483647) throw badRequest("The call total is larger than the supported amount");
+
+  return prisma.$transaction(async (tx) => {
+    const members = await tx.member.findMany({
+      where: { tenantId: input.tenantId, projectId: input.projectId, status: "active", id: { in: amounts.map((row) => row.memberId) } },
+      select: { id: true }
+    });
+    if (members.length !== amounts.length) throw badRequest("Every member in a call must be an active member of this project");
+
+    const schedule = await tx.schedule.create({
+      data: {
+        tenantId: input.tenantId,
+        projectId: input.projectId,
+        name: input.name,
+        unitAmount: null,
+        totalAmount,
+        dueDate: input.dueDate,
+        status: input.status,
+        penaltyPolicy: toJsonValue(input.penaltyPolicy),
+        createdById: input.createdById
+      }
+    });
+    const dues = [];
+    for (const row of amounts) {
+      dues.push(await tx.due.create({
+        data: {
+          tenantId: input.tenantId,
+          projectId: input.projectId,
+          scheduleId: schedule.id,
+          memberId: row.memberId,
+          amount: row.amount,
+          dueDate: input.dueDate,
+          status: dueStatus
+        },
+        select: { id: true, memberId: true, amount: true }
+      }));
+    }
+    const autoApplied = await applyAdvanceToNewDues(tx, {
+      tenantId: input.tenantId,
+      projectId: input.projectId,
+      scheduleId: schedule.id,
+      dues
+    });
+    if (afterCreate) await afterCreate(tx, schedule);
+    return { schedule, duesCreated: dues.length, autoAppliedTotal: autoApplied.autoAppliedTotal };
+  });
+}

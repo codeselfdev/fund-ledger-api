@@ -4,6 +4,7 @@ import { z } from "zod";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../core/prisma/client.js";
 import { badRequest, conflict } from "../../core/http/api-error.js";
+import { usesFundEngine } from "../../core/projects/project-types.js";
 
 const money = z.number().int().min(0).max(2147483647);
 const calendarDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(value => {
@@ -67,7 +68,7 @@ async function plan(db: Db, context: FundImportContext, input: FundImportInput) 
     db.member.findMany({ where: scope, orderBy: { createdAt: "asc" } }),
     db.due.count({ where: scope }), db.schedule.count({ where: scope }), db.deposit.count({ where: scope }),
   ]);
-  if (project.projectType !== "fund_shares") throw badRequest("Existing-fund import is available for Fund / Shares projects.");
+  if (!usesFundEngine(project.projectType)) throw badRequest("Existing-fund import is available for Fund / Shares and Land development projects.");
   if (dues || schedules || deposits) throw conflict("Opening history can only be imported before this fund has schedules, dues or deposits. Existing balances will not be overwritten.");
   const used = new Set<string>();
   const matches = input.rows.map(row => {

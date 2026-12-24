@@ -11,3 +11,7 @@ Both Sign in and Create account offer an Email / Mobile selector. Email codes us
 Email OTPs expire after five minutes. Resending invalidates previous codes, successful verification consumes a code atomically, and request/login endpoints are rate limited. Missing codes never authenticate, including in development. Production responses do not expose development codes.
 
 No new environment variables or database migration are required. SMTP and Firebase must already be configured to deliver real codes. Tests mock delivery and persistence; they do not send real messages or modify the application database.
+
+## Demo / store-review account
+
+Set `DEMO_ACCOUNT_EMAIL` (e.g. `hello.appnesta@gmail.com`) and `DEMO_ACCOUNT_OTP` (exactly 6 digits) on the API. Requesting an email code for that address sends nothing, and login accepts the fixed code. It applies only to email login for that one address — not mobile/SMS, identity links, or any other email. The normal per-contact attempt limits still apply. Leave either variable empty to disable. The first login with the demo email opens the usual signup/onboarding to create its organization; after that it signs straight in.

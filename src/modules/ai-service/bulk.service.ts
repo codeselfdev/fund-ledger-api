@@ -38,7 +38,7 @@ const entities:Partial<Record<Operation,BusinessEntity>>={bulk_customers:'custom
 async function projectContext(db:Db,a:Auth,operation?:Operation){
  if(!a.roles.some(r=>['owner','admin','accountant'].includes(r)))throw forbidden('Only accountants and administrators may use bulk AI entry.');
  const project=await db.project.findFirst({where:{id:a.projectId,tenantId:a.tenantId,isActive:true}});
- if(!project||!['fund_shares','accounting','billing','construction'].includes(project.projectType))throw forbidden('Choose an active supported project.');
+ if(!project||!['fund_shares','land_development','accounting','billing','construction'].includes(project.projectType))throw forbidden('Choose an active supported project.');
  const policy=await db.onboardingProgress.findUnique({where:{tenantId:a.tenantId},select:{incomeApprovalFlow:true,expenseApprovalFlow:true}});
  if(operation==='bulk_incomes'&&!isAdmin(a)&&policy?.incomeApprovalFlow&&policy.incomeApprovalFlow!=='accountant_only')throw forbidden('The income approval rule requires an authorized administrator.');
  const tenant=await db.tenant.findUniqueOrThrow({where:{id:a.tenantId},select:{ subscription: true, currency:true}});

@@ -33,6 +33,13 @@ export function routeMenuKeys(path: string, method: string, query: Record<string
     const construction: Record<string, string> = { control:'construction_control', locations: 'construction_budgets', 'work-packages': 'construction_budgets', tasks: 'construction_budgets', phases: 'construction_budgets', configuration: 'construction_setup', overview: 'construction_reports', 'cost-heads': 'construction_budgets', boq: 'construction_boq', allocations: 'construction_boq', contractors: 'construction_contractors', contracts: 'construction_contractors', suppliers: 'construction_suppliers', 'supplier-bills': 'construction_suppliers', materials: 'construction_materials', labor: 'construction_labor', 'running-bills': 'construction_running_bills', funding: 'construction_funding', 'change-orders': 'construction_changes', payments: 'construction_payments', 'site-logs': 'construction_site_log', wastage: 'construction_wastage' };
     return construction[action] ? [construction[action]] : [];
   }
+  if (root === 'land') {
+    if (action === 'calls') return ['land_calls'];
+    if (action === 'sales') return ['land_sales'];
+    if (action === 'documents' || action === 'missing-documents') return ['land_documents'];
+    if (action === 'overview' && !write) return ['land_project', 'land_calls', 'land_sales', 'land_documents'];
+    return ['land_project'];
+  }
   if (root === 'payroll') {
     if (action === 'portal') {
       const portal: Record<string,string> = { employees:'payroll_employees', departments:'payroll_org', designations:'payroll_org', projects:'payroll_projects', tasks:'payroll_tasks', documents:'payroll_documents', location:'payroll_location', 'location-requests':'payroll_location', 'work-split':'payroll_tasks' };

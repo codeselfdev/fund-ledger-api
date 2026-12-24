@@ -3,13 +3,14 @@ import { badRequest, conflict, forbidden } from '../../core/http/api-error.js';
 import { tenantAccounts } from '../../core/identity/tenant-accounts.js';
 import { assertPersonCapacity } from '../../core/subscription/quota.service.js';
 import { businessPhoneIdentity } from '../business-setup/contract.js';
+import { usesFundEngine } from "../../core/projects/project-types.js";
 type Db=Prisma.TransactionClient;
 type Auth={tenantId:string;projectId:string;userId:string};
 type MemberRow={name:string;mobile:string;shares:number;email?:string;address?:string};
 /** Previews are create-only and retain the member snapshot so confirmation can detect changes. */
 export async function memberBatchPlan(db:Db,a:Auth,rows:MemberRow[]){
  const project=await db.project.findFirstOrThrow({where:{id:a.projectId,tenantId:a.tenantId,isActive:true}});
- if(project.projectType!=='fund_shares')throw forbidden('Add members in a Fund / Shares project.');
+ if(!usesFundEngine(project.projectType))throw forbidden('Add members in a Fund / Shares or Land development project.');
  const members=await db.member.findMany({where:{tenantId:a.tenantId,projectId:a.projectId},orderBy:{id:'asc'},select:{id:true,name:true,mobile:true,email:true,shares:true,status:true,updatedAt:true}});
  const seen=new Set<string>();
  let shares=members.filter(member=>member.status==='active').reduce((sum,member)=>sum+member.shares,0);

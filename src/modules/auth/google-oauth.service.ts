@@ -19,6 +19,7 @@ import {
 } from "./auth.service.js";
 
 import { createAccountSelection, type AccountSelectionPayload } from "./account-selection.service.js";
+import type { ProjectTypeKey } from "../../core/projects/project-types.js";
 
 const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -376,7 +377,7 @@ export async function signupWithGoogleTicket(input: {
   ownerMobile?: string;
   projectName?: string;
   totalShares?: number;
-  projectType?: "fund_shares" | "accounting" | "billing" | "construction" | "payroll_pf" | "institute";
+  projectType?: ProjectTypeKey;
   ownerIsMember?: boolean;
 }): Promise<GoogleSignupResult> {
   pruneTickets();

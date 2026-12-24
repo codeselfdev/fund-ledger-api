@@ -20,6 +20,7 @@ export function defaultPins(projectType: string, roles: readonly string[], porta
     const defaults: Record<string, string[]> = {
         payroll_pf: ['payroll_employees', 'payroll_attendance', 'payroll_run', 'payroll_leave', 'payroll_bills', 'payroll_pf', 'accounts', 'expenses'],
         fund_shares: ['members', 'income', 'expenses', 'schedules', 'notices', 'reports', 'accounts', 'assets'],
+        land_development: ['land_project', 'land_calls', 'land_sales', 'land_documents', 'members', 'income', 'expenses', 'accounts'],
         accounting: ['customers', 'inventory', 'purchases', 'quotation', 'sale', 'receivables', 'expenses', 'accounts'],
         billing: ['customers', 'inventory', 'purchases', 'billing_invoices', 'billing_collections', 'billing_outstanding', 'billing_subscriptions', 'accounts'],
         construction: ['construction_budgets', 'construction_boq', 'construction_running_bills', 'construction_suppliers', 'construction_materials', 'construction_funding', 'expenses', 'assets'],

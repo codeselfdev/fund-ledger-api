@@ -232,6 +232,7 @@ model Tenant {
 }
 
 enum ProjectType {
+  land_development
   institute
   fund_shares
   accounting
@@ -246,6 +247,11 @@ enum DepositApprovalRoute {
 }
 
 model Project {
+  landSettings Json? @map("land_settings")
+  landStages LandStage[]
+  landLinks LandLink[]
+  landShareSales LandShareSale[]
+  landDocuments LandDocument[]
   deletionStartedAt DateTime? @map("deletion_started_at")
   payrollPortalRecords PayrollPortalRecord[]
   constructionRequisitions ConstructionRequisition[]
@@ -4306,4 +4312,149 @@ model TransactionReversal {
   @@unique([projectId, kind, recordId])
   @@unique([projectId, requestKey])
   @@map("transaction_reversals")
+}
+
+// Land development projects reuse the Fund / Shares ledger (members, dues, deposits,
+// expenses, income and accounts). These tables only add the land-specific structure.
+enum LandStageStatus {
+  not_started
+  in_progress
+  done
+  skipped
+}
+
+enum LandEntryType {
+  expense
+  income
+  schedule
+  deposit
+}
+
+enum LandLinkPurpose {
+  general
+  land_price
+  share_sale
+  contribution
+}
+
+enum LandSplitMethod {
+  custom
+  ownership
+  equal
+}
+
+enum LandSaleStatus {
+  active
+  cancelled
+}
+
+enum LandDocumentCategory {
+  deed
+  sale_agreement
+  mutation_khatian
+  survey_map
+  soil_test
+  concept_plan
+  architectural_drawing
+  structural_drawing
+  rajuk_approval
+  legal
+  receipt
+  share_certificate
+  other
+}
+
+model LandStage {
+  id          String          @id @default(cuid())
+  tenantId    String          @map("tenant_id")
+  projectId   String          @map("project_id")
+  key         String
+  title       String
+  sortOrder   Int             @map("sort_order")
+  status      LandStageStatus @default(not_started)
+  budget      Int             @default(0)
+  notes       String?
+  startedOn   DateTime?       @db.Date @map("started_on")
+  completedOn DateTime?       @db.Date @map("completed_on")
+  createdAt   DateTime        @default(now()) @map("created_at")
+  updatedAt   DateTime        @updatedAt @map("updated_at")
+
+  project   Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  links     LandLink[]
+  documents LandDocument[]
+
+  @@unique([projectId, key])
+  @@index([tenantId, projectId])
+  @@map("land_stages")
+}
+
+model LandLink {
+  id          String           @id @default(cuid())
+  tenantId    String           @map("tenant_id")
+  projectId   String           @map("project_id")
+  entryType   LandEntryType    @map("entry_type")
+  entryId     String           @map("entry_id")
+  stageId     String?          @map("stage_id")
+  purpose     LandLinkPurpose  @default(general)
+  saleId      String?          @map("sale_id")
+  splitMethod LandSplitMethod? @map("split_method")
+  createdById String           @map("created_by_id")
+  createdAt   DateTime         @default(now()) @map("created_at")
+  updatedAt   DateTime         @updatedAt @map("updated_at")
+
+  project Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  stage   LandStage?     @relation(fields: [stageId], references: [id], onDelete: SetNull)
+  sale    LandShareSale? @relation(fields: [saleId], references: [id], onDelete: Restrict)
+
+  @@unique([projectId, entryType, entryId])
+  @@index([tenantId, projectId, purpose])
+  @@index([tenantId, projectId, stageId])
+  @@map("land_links")
+}
+
+model LandShareSale {
+  id            String         @id @default(cuid())
+  tenantId      String         @map("tenant_id")
+  projectId     String         @map("project_id")
+  buyerName     String         @map("buyer_name")
+  buyerMobile   String?        @map("buyer_mobile")
+  shares        Int
+  pricePerShare Int            @map("price_per_share")
+  totalAmount   Int            @map("total_amount")
+  saleDate      DateTime       @db.Date @map("sale_date")
+  status        LandSaleStatus @default(active)
+  note          String?
+  createdById   String         @map("created_by_id")
+  createdAt     DateTime       @default(now()) @map("created_at")
+  updatedAt     DateTime       @updatedAt @map("updated_at")
+
+  project Project    @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  links   LandLink[]
+
+  @@index([tenantId, projectId, status])
+  @@map("land_share_sales")
+}
+
+model LandDocument {
+  id           String               @id @default(cuid())
+  tenantId     String               @map("tenant_id")
+  projectId    String               @map("project_id")
+  fileId       String               @map("file_id")
+  title        String
+  category     LandDocumentCategory @default(other)
+  stageId      String?              @map("stage_id")
+  entryType    LandEntryType?       @map("entry_type")
+  entryId      String?              @map("entry_id")
+  documentDate DateTime?            @db.Date @map("document_date")
+  note         String?
+  uploadedById String               @map("uploaded_by_id")
+  createdAt    DateTime             @default(now()) @map("created_at")
+  deletedAt    DateTime?            @map("deleted_at")
+
+  project Project    @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  stage   LandStage? @relation(fields: [stageId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, projectId, deletedAt])
+  @@index([projectId, entryType, entryId])
+  @@map("land_documents")
 }

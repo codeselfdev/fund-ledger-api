@@ -12,6 +12,8 @@ import { createProvisionedOnboardingSeed } from "../../core/onboarding/onboardin
 import { createTrialSubscription, createOneMonthTrial, DEFAULT_TRIAL_DAYS } from "../../core/subscription/subscription.service.js";
 import { ensureUserProjectMember } from "../../core/security/member-link.service.js";
 import { createSessionToken } from "../auth/auth.service.js";
+import { usesFundEngine } from "../../core/projects/project-types.js";
+import { seedLandStages } from "../land/land.service.js";
 
 // Re-export so callers can keep one import path if needed
 export { DEFAULT_TRIAL_DAYS } from "../../core/subscription/subscription.service.js";
@@ -102,6 +104,7 @@ async function provisionTenantOnce(input: ProvisionTenantInput): Promise<Provisi
         penaltyPolicy: input.penaltyPolicy
       }
     });
+    if (project.projectType === "land_development") await seedLandStages(tx, { tenantId: tenant.id, projectId: project.id });
 
     const user = await tenantAccounts(tx).create({
       data: {
@@ -112,7 +115,7 @@ async function provisionTenantOnce(input: ProvisionTenantInput): Promise<Provisi
       }
     });
 
-    const ensuredMember = input.ownerIsMember && (!input.projectType || ["fund_shares", "construction"].includes(input.projectType)) ? await ensureUserProjectMember(tx, {
+    const ensuredMember = input.ownerIsMember && (!input.projectType || ["fund_shares", "land_development", "construction"].includes(input.projectType)) ? await ensureUserProjectMember(tx, {
       tenantId: tenant.id,
       projectId: project.id,
       user: { id: user.id,
@@ -153,7 +156,7 @@ async function provisionTenantOnce(input: ProvisionTenantInput): Promise<Provisi
         organizationStepStatus: onboarding.organizationStepStatus,
         accountantStepStatus: onboarding.accountantStepStatus,
         accountsStepStatus: onboarding.accountsStepStatus,
-        shareholdersStepStatus: input.projectType && input.projectType !== "fund_shares" ? "skipped" : onboarding.shareholdersStepStatus,
+        shareholdersStepStatus: input.projectType && !usesFundEngine(input.projectType) ? "skipped" : onboarding.shareholdersStepStatus,
         incomeApprovalFlow: onboarding.incomeApprovalFlow,
         expenseApprovalFlow: onboarding.expenseApprovalFlow,
         completedAt: onboarding.completedAt

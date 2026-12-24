@@ -7,7 +7,7 @@ import { calculateDueBalance } from "../members/member-settlement.service.js";
 import { outstanding as invoiceOutstanding } from "../billing/billing.policy.js";
 import { DEFAULT_RULES, DEFAULT_SETTINGS, MAX_SENDS_PER_DUE, addDays, dhakaNow, keyOf, offDayReason, planRule, relativeLabel, renderMessage, ruleLabel, shortDate, sendsFor, timeFor, totalSends, type OffDayRule, type ReminderRule, type ReminderSettings } from "./reminders.policy.js";
 
-export const REMINDER_PROJECT_TYPES = ["fund_shares", "billing"] as const;
+export const REMINDER_PROJECT_TYPES = ["fund_shares", "land_development", "billing"] as const;
 type Scope = { tenantId: string; projectId: string };
 /** One unpaid deadline for one recipient: a member's installment due, or a customer's invoice. */
 export interface DueItem { recipientId: string; recipientName: string; groupKey: string; groupName: string; dueDate: string; amount: number; email?: string | null }
@@ -20,7 +20,7 @@ const sortRules = <T extends ReminderRule>(rules: T[]) => [...rules].sort((a, b)
 export async function reminderProject(scope: Scope) {
   const project = await prisma.project.findFirst({ where: { id: scope.projectId, tenantId: scope.tenantId }, select: { id: true, name: true, projectType: true } });
   if (!project) throw notFound("Project not found");
-  if (!(REMINDER_PROJECT_TYPES as readonly string[]).includes(project.projectType)) throw notFound("Payment reminders are available in Fund / Shares and Billing projects");
+  if (!(REMINDER_PROJECT_TYPES as readonly string[]).includes(project.projectType)) throw notFound("Payment reminders are available in Fund / Shares, Land development and Billing projects");
   return project;
 }
 /** First open seeds the recommended reminders, switched off until an admin turns them on. */

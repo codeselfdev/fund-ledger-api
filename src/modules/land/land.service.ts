@@ -1,0 +1,192 @@
+import { Prisma, type Role } from "@prisma/client";
+import { prisma } from "../../core/prisma/client.js";
+import { forbidden, notFound } from "../../core/http/api-error.js";
+import { DEFAULT_LAND_STAGES, landSettings, landSummary, memberPositions } from "./land.policy.js";
+
+type Scope = { tenantId: string; projectId: string };
+type Db = Prisma.TransactionClient | typeof prisma;
+
+/** Roles that see every member's figures. Members see only their own row. */
+const FULL_VIEW_ROLES: Role[] = ["owner", "admin", "accountant", "approver", "auditor", "cashier"];
+export const canSeeAllMembers = (roles: Role[]) => roles.some((role) => FULL_VIEW_ROLES.includes(role));
+
+export async function requireLandProject(scope: Scope) {
+  const project = await prisma.project.findFirst({ where: { id: scope.projectId, tenantId: scope.tenantId, isActive: true } });
+  if (!project || project.projectType !== "land_development") throw forbidden("This feature belongs to Land development projects");
+  return project;
+}
+
+/** New land projects start with the usual stages; seeding twice changes nothing. */
+export async function seedLandStages(tx: Db, scope: Scope) {
+  await tx.landStage.createMany({
+    data: DEFAULT_LAND_STAGES.map((stage, index) => ({ ...scope, key: stage.key, title: stage.title, sortOrder: (index + 1) * 10 })),
+    skipDuplicates: true
+  });
+}
+
+/** Income may be recorded by admins, or by the role the project's income flow names. */
+export async function canRecordIncome(tenantId: string, roles: Role[]) {
+  const progress = await prisma.onboardingProgress.findUnique({ where: { tenantId }, select: { incomeApprovalFlow: true } });
+  const flow = progress?.incomeApprovalFlow ?? "accountant_only";
+  return roles.includes("admin") || roles.includes("owner") || roles.includes(flow === "accountant_only" ? "accountant" : "approver");
+}
+
+const sumBy = <T>(rows: T[], pick: (row: T) => number) => rows.reduce((sum, row) => sum + pick(row), 0);
+
+/** Live totals behind the overview. Every amount comes from the ledger rows themselves. */
+export async function landOverview(scope: Scope, viewer: { roles: Role[]; memberId: string | null; memberIds?: string[] }) {
+  const project = await requireLandProject(scope);
+  const settings = landSettings(project.landSettings);
+  const [stages, links, dues, advances, expenses, incomes, sales, accounts, members, documents] = await Promise.all([
+    prisma.landStage.findMany({ where: scope, orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }] }),
+    prisma.landLink.findMany({ where: scope }),
+    prisma.due.findMany({ where: scope, select: { memberId: true, scheduleId: true, amount: true, paidAmount: true, waivedAmount: true } }),
+    prisma.deposit.findMany({ where: { ...scope, status: "confirmed", allocate: "advance" }, select: { memberId: true, amount: true, refundedAmount: true, allocations: { select: { amount: true } } } }),
+    prisma.expense.findMany({ where: { ...scope, status: { in: ["pending", "approved", "paid"] } }, select: { id: true, amount: true, status: true } }),
+    prisma.accountTransaction.findMany({ where: { ...scope, referenceType: "income", direction: "money_in", reversedAt: null }, select: { id: true, amount: true } }),
+    prisma.landShareSale.findMany({ where: { ...scope, status: "active" }, select: { id: true, shares: true, totalAmount: true } }),
+    prisma.account.findMany({ where: scope, select: { balance: true } }),
+    prisma.member.findMany({ where: { ...scope, status: "active" }, select: { id: true, name: true, shares: true }, orderBy: { createdAt: "asc" } }),
+    prisma.landDocument.groupBy({ by: ["stageId"], where: { ...scope, deletedAt: null }, _count: true })
+  ]);
+
+  const linkOf = new Map(links.map((link) => [`${link.entryType}:${link.entryId}`, link]));
+  const expenseLink = (id: string) => linkOf.get(`expense:${id}`);
+  const landExpenses = expenses.filter((row) => expenseLink(row.id)?.purpose === "land_price");
+  const saleIncomeIds = new Set(links.filter((link) => link.entryType === "income" && link.purpose === "share_sale").map((link) => link.entryId));
+  const remainingAdvance = (row: (typeof advances)[number]) => Math.max(0, row.amount - row.refundedAmount - sumBy(row.allocations, (a) => a.amount));
+
+  const summary = landSummary({
+    agreedPrice: settings.agreed_price ?? 0,
+    landPricePaid: sumBy(landExpenses.filter((row) => row.status === "paid"), (row) => row.amount),
+    landPricePending: sumBy(landExpenses.filter((row) => row.status !== "paid"), (row) => row.amount),
+    contributionsCalled: sumBy(dues, (row) => row.amount - row.waivedAmount),
+    contributionsPaid: sumBy(dues, (row) => row.paidAmount),
+    advanceHeld: sumBy(advances, remainingAdvance),
+    expensesPaid: sumBy(expenses.filter((row) => row.status === "paid"), (row) => row.amount),
+    expensesPending: sumBy(expenses.filter((row) => row.status !== "paid"), (row) => row.amount),
+    otherIncome: sumBy(incomes.filter((row) => !saleIncomeIds.has(row.id)), (row) => row.amount),
+    saleTotalShares: settings.sale_total_shares ?? 0,
+    salePricePerShare: settings.sale_price_per_share ?? 0,
+    sharesSold: sumBy(sales, (row) => row.shares),
+    saleValue: sumBy(sales, (row) => row.totalAmount),
+    saleCollected: sumBy(incomes.filter((row) => saleIncomeIds.has(row.id)), (row) => row.amount),
+    cashBalance: sumBy(accounts, (row) => row.balance)
+  });
+
+  const docCount = new Map(documents.map((row) => [row.stageId, row._count]));
+  const stageRows = stages.map((stage) => {
+    const stageExpenses = expenses.filter((row) => expenseLink(row.id)?.stageId === stage.id);
+    const callIds = new Set(links.filter((link) => link.entryType === "schedule" && link.stageId === stage.id).map((link) => link.entryId));
+    const callDues = dues.filter((row) => callIds.has(row.scheduleId));
+    const spent = sumBy(stageExpenses.filter((row) => row.status === "paid"), (row) => row.amount);
+    return {
+      id: stage.id, key: stage.key, title: stage.title, status: stage.status, sort_order: stage.sortOrder,
+      budget: stage.budget, notes: stage.notes,
+      started_on: stage.startedOn?.toISOString().slice(0, 10) ?? null,
+      completed_on: stage.completedOn?.toISOString().slice(0, 10) ?? null,
+      spent, awaiting_payment: sumBy(stageExpenses.filter((row) => row.status !== "paid"), (row) => row.amount),
+      remaining_budget: stage.budget - spent,
+      called: sumBy(callDues, (row) => row.amount - row.waivedAmount), collected: sumBy(callDues, (row) => row.paidAmount),
+      documents: docCount.get(stage.id) ?? 0
+    };
+  });
+
+  const positions = memberPositions(members.map((member) => {
+    const memberDues = dues.filter((row) => row.memberId === member.id);
+    return {
+      id: member.id, name: member.name, shares: member.shares,
+      called: sumBy(memberDues, (row) => row.amount - row.waivedAmount),
+      paid: sumBy(memberDues, (row) => row.paidAmount),
+      advance: sumBy(advances.filter((row) => row.memberId === member.id), remainingAdvance)
+    };
+  }));
+  const own = new Set([viewer.memberId, ...(viewer.memberIds ?? [])].filter(Boolean) as string[]);
+  const fullView = canSeeAllMembers(viewer.roles);
+  return {
+    project: { id: project.id, name: project.name, total_shares: project.totalShares },
+    settings,
+    summary,
+    stages: stageRows,
+    members: fullView ? positions : positions.filter((row) => own.has(row.member_id)),
+    members_visible: fullView ? "all" : "own",
+    documents_total: sumBy(documents, (row) => row._count),
+    unassigned_documents: docCount.get(null) ?? 0
+  };
+}
+
+/** Contribution calls are schedules; the link row adds their stage and how they were split. */
+export async function listCalls(scope: Scope) {
+  const [schedules, links, stages] = await Promise.all([
+    prisma.schedule.findMany({ where: { ...scope, purpose: "contribution" }, orderBy: { dueDate: "desc" }, include: { dues: { select: { amount: true, paidAmount: true, waivedAmount: true } } } }),
+    prisma.landLink.findMany({ where: { ...scope, entryType: "schedule" } }),
+    prisma.landStage.findMany({ where: scope, select: { id: true, title: true } })
+  ]);
+  const linkBySchedule = new Map(links.map((link) => [link.entryId, link]));
+  const stageTitle = new Map(stages.map((stage) => [stage.id, stage.title]));
+  return schedules.map((schedule) => {
+    const link = linkBySchedule.get(schedule.id);
+    const called = sumBy(schedule.dues, (row) => row.amount - row.waivedAmount);
+    const paid = sumBy(schedule.dues, (row) => row.paidAmount);
+    return {
+      id: schedule.id, name: schedule.name, status: schedule.status,
+      due_date: schedule.dueDate.toISOString().slice(0, 10),
+      unit_amount: schedule.unitAmount,
+      split_method: link?.splitMethod ?? (schedule.unitAmount ? "ownership" : "custom"),
+      stage_id: link?.stageId ?? null, stage_title: link?.stageId ? stageTitle.get(link.stageId) ?? null : null,
+      members: schedule.dues.length, called, paid, outstanding: Math.max(0, called - paid)
+    };
+  });
+}
+
+export async function listSales(scope: Scope) {
+  const [sales, links, incomes] = await Promise.all([
+    prisma.landShareSale.findMany({ where: scope, orderBy: [{ saleDate: "desc" }, { createdAt: "desc" }] }),
+    prisma.landLink.findMany({ where: { ...scope, entryType: "income", purpose: "share_sale" } }),
+    prisma.accountTransaction.findMany({ where: { ...scope, referenceType: "income", direction: "money_in", reversedAt: null }, select: { id: true, amount: true, occurredOn: true, createdAt: true, account: { select: { name: true } } } })
+  ]);
+  const incomeById = new Map(incomes.map((row) => [row.id, row]));
+  return sales.map((sale) => {
+    const payments = links.filter((link) => link.saleId === sale.id).map((link) => incomeById.get(link.entryId)).filter((row): row is NonNullable<typeof row> => Boolean(row));
+    const collected = sumBy(payments, (row) => row.amount);
+    return {
+      id: sale.id, buyer_name: sale.buyerName, buyer_mobile: sale.buyerMobile, shares: sale.shares,
+      price_per_share: sale.pricePerShare, total_amount: sale.totalAmount,
+      sale_date: sale.saleDate.toISOString().slice(0, 10), status: sale.status, note: sale.note,
+      collected, receivable: sale.status === "active" ? Math.max(0, sale.totalAmount - collected) : 0,
+      payments: payments.map((row) => ({ id: row.id, amount: row.amount, account_name: row.account.name, date: (row.occurredOn ?? row.createdAt).toISOString().slice(0, 10) }))
+    };
+  });
+}
+
+/** Ledger entries that have no supporting document yet. Attachments stay optional. */
+export async function missingDocuments(scope: Scope) {
+  const [expenses, deposits, incomes, documents] = await Promise.all([
+    prisma.expense.findMany({ where: { ...scope, docFileId: null, status: { in: ["pending", "approved", "paid"] } }, select: { id: true, title: true, amount: true, status: true, expenseDate: true, createdAt: true }, orderBy: { createdAt: "desc" }, take: 300 }),
+    prisma.deposit.findMany({ where: { ...scope, proofFileId: null, status: { in: ["submitted", "pending_accountant", "pending_approver", "confirmed"] } }, select: { id: true, amount: true, status: true, createdAt: true, member: { select: { name: true } } }, orderBy: { createdAt: "desc" }, take: 300 }),
+    prisma.accountTransaction.findMany({ where: { ...scope, referenceType: "income", direction: "money_in", reversedAt: null }, select: { id: true, amount: true, incomeSource: true, description: true, occurredOn: true, createdAt: true }, orderBy: { createdAt: "desc" }, take: 300 }),
+    prisma.landDocument.findMany({ where: { ...scope, deletedAt: null, entryId: { not: null } }, select: { entryType: true, entryId: true } })
+  ]);
+  const documented = new Set(documents.map((row) => `${row.entryType}:${row.entryId}`));
+  const rows = [
+    ...expenses.filter((row) => !documented.has(`expense:${row.id}`)).map((row) => ({ entry_type: "expense" as const, entry_id: row.id, title: row.title, amount: row.amount, status: row.status, date: (row.expenseDate ?? row.createdAt).toISOString().slice(0, 10) })),
+    ...deposits.filter((row) => !documented.has(`deposit:${row.id}`)).map((row) => ({ entry_type: "deposit" as const, entry_id: row.id, title: `Deposit from ${row.member.name}`, amount: row.amount, status: row.status, date: row.createdAt.toISOString().slice(0, 10) })),
+    ...incomes.filter((row) => !documented.has(`income:${row.id}`)).map((row) => ({ entry_type: "income" as const, entry_id: row.id, title: row.incomeSource ?? row.description ?? "Income", amount: row.amount, status: "received", date: (row.occurredOn ?? row.createdAt).toISOString().slice(0, 10) }))
+  ].sort((a, b) => b.date.localeCompare(a.date));
+  return { total: rows.length, entries: rows.slice(0, 200) };
+}
+
+/** Confirms a ledger entry belongs to this project before a link or document points at it. */
+export async function assertEntry(db: Db, scope: Scope, entryType: "expense" | "income" | "schedule" | "deposit", entryId: string) {
+  const found = entryType === "expense" ? await db.expense.findFirst({ where: { ...scope, id: entryId }, select: { id: true } })
+    : entryType === "deposit" ? await db.deposit.findFirst({ where: { ...scope, id: entryId }, select: { id: true } })
+    : entryType === "schedule" ? await db.schedule.findFirst({ where: { ...scope, id: entryId }, select: { id: true } })
+    : await db.accountTransaction.findFirst({ where: { ...scope, id: entryId, referenceType: "income", direction: "money_in" }, select: { id: true } });
+  if (!found) throw notFound("That transaction was not found in this project");
+}
+
+export async function assertStage(db: Db, scope: Scope, stageId: string | null | undefined) {
+  if (!stageId) return;
+  const found = await db.landStage.findFirst({ where: { ...scope, id: stageId }, select: { id: true } });
+  if (!found) throw notFound("Stage not found");
+}

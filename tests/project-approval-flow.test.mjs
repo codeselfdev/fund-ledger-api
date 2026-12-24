@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import ts from 'typescript';
 import { z } from 'zod';
+const projectTypes = (() => { const m = { exports: {} }; new Function('require', 'module', 'exports', ts.transpileModule(fs.readFileSync(new URL('../src/core/projects/project-types.ts', import.meta.url), 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText)(name => { throw Error(`Unexpected import ${name}`); }, m, m.exports); return m.exports; })();
 function harness({ access = true, projectType = 'fund_shares', existing = true } = {}) {
   const routes = {}, guards = [], queries = [], writes = [], audits = [];
   let stored = existing ? { incomeApprovalFlow:'accountant_only',expenseApprovalFlow:'accountant_and_approver',status:'completed',accountantUserId:'existing-accountant' } : null;
@@ -17,7 +18,7 @@ function harness({ access = true, projectType = 'fund_shares', existing = true }
   };
   const deps = {
     express: { Router: () => ({ use: fn => guards.push(fn), get: (path,...handlers) => routes.get = handlers, put: (path,...handlers) => routes.put = handlers }) },
-    zod: { z }, '../../core/prisma/client.js': { prisma:db },
+    zod: { z }, '../../core/prisma/client.js': { prisma:db }, '../../core/projects/project-types.js': projectTypes,
     '../../core/http/async-handler.js': { asyncHandler: fn => fn },
     '../../core/http/api-error.js': Object.fromEntries(['badRequest','forbidden','notFound'].map(name => [name, message => Error(name+': '+(message??''))])),
     '../../core/http/response.js': { ok: (_res,value) => value },
@@ -46,6 +47,9 @@ test('members, accountants, inactive admins and cross-project or cross-tenant ca
 test('invalid flow values, extra keys and non-fund projects are rejected without writes',async()=>{
   const h=harness();for(const body of [{income:'invalid',expense:'accountant_only'},{income:'accountant_only'},{...h.req.body,tenant_id:'other'}])assert.equal(h.schema.safeParse(body).success,false);
   const business=harness({projectType:'accounting'});await assert.rejects(business.call('put'),/Fund/);assert.equal(business.writes.length,0);
+});
+test('land development projects share the fund approval rules',async()=>{
+  const land=harness({projectType:'land_development'});await land.call('put');assert.equal(land.writes.length,1);
 });
 test('legacy organizations without tracked onboarding can save rules without creating a required setup',async()=>{
   const h=harness({existing:false});assert.deepEqual(await h.call('get'),{scope:'organization',income:'accountant_only',expense:'accountant_and_approver'});

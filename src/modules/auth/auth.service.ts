@@ -9,6 +9,8 @@ import { hashToken, sessionExpiryDate, signAccessToken } from "../../core/securi
 import { sendOtpEmail } from "../../core/mail/mailer.service.js";
 import { verifyAuthIdToken, verifyFirebasePhoneIdToken } from "../../core/firebase/admin.js";
 import { summarizeProjectMemberships } from "../../core/security/project-access.js";
+import { verifyDemoOtp } from "./demo-account.js";
+import type { ProjectTypeKey } from "../../core/projects/project-types.js";
 
 export type LoginSessionPayload = {
   token: string;
@@ -19,7 +21,7 @@ export type LoginSessionPayload = {
   memberships: Array<{
     project_id: string;
     project_name: string;
-    project_type: "fund_shares" | "accounting" | "billing" | "construction" | "payroll_pf" | "institute";
+    project_type: ProjectTypeKey;
     role: string;
     roles: string[];
     member_id: string | null;
@@ -91,6 +93,7 @@ export function smsOtpContact(mobile: string) {
 
 export async function verifyOtp(contact: string, code?: string) {
   if (!code || !/^\d{6}$/.test(code)) return false;
+  if (verifyDemoOtp(contact, code)) return true;
   // Email, SMS and link challenges use an exact namespaced key, never phone suffix matching.
   const exact = contact.startsWith("email:") || contact.startsWith("sms:") || contact.startsWith("link:");
   const otp = await prisma.otpCode.findFirst({

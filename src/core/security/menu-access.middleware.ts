@@ -5,6 +5,7 @@ import { effectiveProjectRoles } from './project-access.js';
 import { menuGrant } from './menu-access.js';
 import { uploadMenuKeys } from './upload-menu-access.js';
 import { personalAccessPath, routeMenuKeys } from './menu-access.policy.js';
+import { usesFundEngine } from "../projects/project-types.js";
 
 export async function enforceMenuAccess(req: Request) {
   if (/^\/v1\/institute(?:\/|$)/.test(req.originalUrl ?? "")) return;
@@ -21,7 +22,7 @@ export async function enforceMenuAccess(req: Request) {
   if (path === '/v1/billing/overview') keys = ['billing_reports'];
   if (path === '/v1/construction/overview') keys = ['overview', 'construction_reports'];
   if (path === '/v1/accounting/overview') keys = ['overview', 'quotation', 'order', 'sale', 'receivables'];
-  if (keys?.some(key => ['inventory', 'purchases', 'dealers'].includes(key)) && project?.projectType === 'fund_shares') keys = ['commerce'];
+  if (keys?.some(key => ['inventory', 'purchases', 'dealers'].includes(key)) && usesFundEngine(project?.projectType)) keys = ['commerce'];
   if (project?.projectType === 'construction' && keys?.includes('inventory')) keys = ['construction_materials'];
   if (project?.projectType === 'construction' && keys?.some(key => ['purchases', 'dealers'].includes(key))) keys = ['construction_suppliers'];
   if (project?.projectType === 'construction' && keys?.some(key => ['members', 'schedules', 'recurring', 'deposits'].includes(key))) keys.push('construction_funding');
