@@ -3,6 +3,7 @@ import { submitDraftExpense } from './expense-submit.service.js';
 import { financialTransaction } from '../accounting/transaction.js';
 import { canReviewExpense } from './expense-review-policy.js';
 import { canDecideInvestorExpense, INVESTOR_EXPENSE_NEEDS_ADMIN, isLandInvestorOnly, isLandProject, landInvestorUserIds } from '../land/land-investor.js';
+import { LandNotice, landNotify } from '../land/land-notify.js';
 import { priorBillRequest } from './recurring-expenses.service.js';
 import { stepDue } from './recurring-expenses.policy.js';
 import { Router } from "express";
@@ -107,7 +108,8 @@ router.post("/", requireProject, requireRoles("owner", "staff", "cashier", "memb
   const auth = requireProjectContext(req);
   const body = req.body as z.infer<typeof expenseBodySchema>;
   // Investors in a land project may post one-off expenses; they wait as pending for an owner or admin.
-  if (isLandInvestorOnly(auth.roles) && !auth.menuRouteGranted) {
+  const postedByInvestor = isLandInvestorOnly(auth.roles) && !auth.menuRouteGranted;
+  if (postedByInvestor) {
     if (!await isLandProject(prisma, { tenantId: auth.tenantId, projectId: auth.projectId })) throw forbidden();
     if (body.repeat) throw badRequest("Investors post one-off expenses. An admin sets up repeating bills.");
   }
@@ -249,6 +251,10 @@ router.post("/", requireProject, requireRoles("owner", "staff", "cashier", "memb
       entityType: "expense",
       entityId: expense.id
     });
+  } else if (postedByInvestor) {
+    // A land investor's expense waits for the owner or an admin.
+    await landNotify({ tenantId: auth.tenantId, projectId: auth.projectId }, { type: LandNotice.InvestorExpenseSubmitted, roles: ["owner", "admin"], actorUserId: auth.userId, entityType: "expense", entityId: expense.id, email: true,
+      title: "Investor expense waiting for you", body: `${expense.title} (Tk ${expense.amount.toLocaleString("en-IN")}) was posted by an investor and needs your approval before it reaches the accounts.` });
   } else {
     // Regular accountant flow - send for approval
     await notifyProjectMembers({
@@ -335,7 +341,8 @@ router.post("/:id/approve", requireProject, requireRoles("accountant", "approver
     where: { id, tenantId: auth.tenantId, projectId: auth.projectId }
   });
   if (!before) throw notFound("Expense not found");
-  if (!canDecideInvestorExpense(auth.roles) && (await landInvestorUserIds(prisma, { tenantId: auth.tenantId, projectId: auth.projectId }, [before.createdById])).size) throw forbidden(INVESTOR_EXPENSE_NEEDS_ADMIN);
+  const investorPosted = (await landInvestorUserIds(prisma, { tenantId: auth.tenantId, projectId: auth.projectId }, [before.createdById])).size > 0;
+  if (investorPosted && !canDecideInvestorExpense(auth.roles)) throw forbidden(INVESTOR_EXPENSE_NEEDS_ADMIN);
   if (approvalFlow === "accountant_only") {
     if (!canReviewExpense(auth.roles, approvalFlow)) {
       throw forbidden("Only an accountant can verify this expense in the current approval flow");
@@ -438,6 +445,8 @@ router.post("/:id/approve", requireProject, requireRoles("accountant", "approver
     decision: "approved"
   });
 
+  if (investorPosted) await landNotify({ tenantId: auth.tenantId, projectId: auth.projectId }, { type: LandNotice.InvestorExpenseApproved, userIds: [before.createdById], actorUserId: auth.userId, entityType: "expense", entityId: id, email: true,
+    title: "Your expense was approved", body: `${before.title} (Tk ${before.amount.toLocaleString("en-IN")}) was approved and posted to the project accounts.` });
   return ok(res, result.expense);
 }));
 
@@ -450,7 +459,8 @@ router.post("/:id/reject", requireProject, requireRoles("accountant", "approver"
     where: { id, tenantId: auth.tenantId, projectId: auth.projectId }
   });
   if (!before) throw notFound("Expense not found");
-  if (!canDecideInvestorExpense(auth.roles) && (await landInvestorUserIds(prisma, { tenantId: auth.tenantId, projectId: auth.projectId }, [before.createdById])).size) throw forbidden(INVESTOR_EXPENSE_NEEDS_ADMIN);
+  const investorPosted = (await landInvestorUserIds(prisma, { tenantId: auth.tenantId, projectId: auth.projectId }, [before.createdById])).size > 0;
+  if (investorPosted && !canDecideInvestorExpense(auth.roles)) throw forbidden(INVESTOR_EXPENSE_NEEDS_ADMIN);
   if (approvalFlow === "accountant_only") {
     if (!canReviewExpense(auth.roles, approvalFlow)) {
       throw forbidden("Only an accountant can reject this expense in the current approval flow");
@@ -501,6 +511,8 @@ router.post("/:id/reject", requireProject, requireRoles("accountant", "approver"
     reason: body.reason
   });
 
+  if (investorPosted) await landNotify({ tenantId: auth.tenantId, projectId: auth.projectId }, { type: LandNotice.InvestorExpenseRejected, userIds: [before.createdById], actorUserId: auth.userId, entityType: "expense", entityId: id, email: true,
+    title: "Your expense was declined", body: `${before.title} (Tk ${before.amount.toLocaleString("en-IN")}) was declined: ${body.reason}` });
   return ok(res, expense);
 }));
 

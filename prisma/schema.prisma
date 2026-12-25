@@ -256,6 +256,9 @@ model Project {
   landSaleInstallments LandSaleInstallment[]
   landProfitDistributions LandProfitDistribution[]
   landProfitPayouts LandProfitPayout[]
+  landStakeTransfers LandStakeTransfer[]
+  landUnits LandUnit[]
+  landAllocationDraws LandAllocationDraw[]
   deletionStartedAt DateTime? @map("deletion_started_at")
   payrollPortalRecords PayrollPortalRecord[]
   constructionRequisitions ConstructionRequisition[]
@@ -606,7 +609,10 @@ model Member {
   commitments PaymentCommitment[]
   recognitions MemberRecognition[]
   landProfitPayouts LandProfitPayout[]
-  landShareHoldings LandShareSale[]
+  landShareHoldings LandShareSale[] @relation("LandShareFundMember")
+  landFreeShares LandShareSale[] @relation("LandInvestorShares")
+  landTransfersOut LandStakeTransfer[] @relation("LandStakeTransferSeller")
+  landTransfersIn LandStakeTransfer[] @relation("LandStakeTransferBuyer")
   reminders   MemberReminder[]
 
   @@unique([tenantId, projectId, mid])
@@ -1139,6 +1145,7 @@ model Account {
   constructionPayments ConstructionPayment[]
   txns             AccountTransaction[]
   landProfitDistributions LandProfitDistribution[]
+  landTransferFees LandStakeTransfer[]
   deposits         Deposit[]
   targetedExpenses Expense[]            @relation("ExpenseTargetAccount")
   purchases        Purchase[]           @relation("PurchaseAccount")
@@ -4353,6 +4360,20 @@ enum LandSplitMethod {
 enum LandSaleStatus {
   active
   cancelled
+  /// An investor asked for shares in their own name; waits for the owner or an admin.
+  requested
+}
+
+enum LandTransferStatus {
+  requested
+  completed
+  rejected
+  cancelled
+}
+
+enum LandTransferFeePayer {
+  seller
+  buyer
 }
 
 enum LandDocumentCategory {
@@ -4428,6 +4449,8 @@ model LandShareCategory {
   description   String?
   sharesForSale Int      @map("shares_for_sale")
   askingPrice   Int      @map("asking_price")
+  /// Dated price rises: [{ starts_on, price }]. Before the first, the asking price applies.
+  priceSteps    Json     @default("[]") @map("price_steps")
   sortOrder     Int      @default(0) @map("sort_order")
   isActive      Boolean  @default(true) @map("is_active")
   createdById   String   @map("created_by_id")
@@ -4436,6 +4459,8 @@ model LandShareCategory {
 
   project Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
   sales   LandShareSale[]
+  units   LandUnit[]
+  draws   LandAllocationDraw[]
 
   @@unique([projectId, name])
   @@index([tenantId, projectId, isActive])
@@ -4517,6 +4542,10 @@ model LandShareSale {
   categoryId    String?        @map("category_id")
   /// The buyer's member record in the linked fund project, once there is one.
   fundMemberId  String?        @map("fund_member_id")
+  /// When the buyer was last sent a sign-in invitation to the shareholders' project.
+  buyerInvitedAt DateTime?     @map("buyer_invited_at")
+  /// An investor who took these shares in their own name, at no cost.
+  investorMemberId String?     @map("investor_member_id")
   shares        Int
   pricePerShare Int            @map("price_per_share")
   totalAmount   Int            @map("total_amount")
@@ -4531,11 +4560,14 @@ model LandShareSale {
   links   LandLink[]
   category     LandShareCategory?    @relation(fields: [categoryId], references: [id], onDelete: Restrict)
   installments LandSaleInstallment[]
-  fundMember   Member?               @relation(fields: [fundMemberId], references: [id], onDelete: SetNull)
+  fundMember   Member?               @relation("LandShareFundMember", fields: [fundMemberId], references: [id], onDelete: SetNull)
+  investor     Member?               @relation("LandInvestorShares", fields: [investorMemberId], references: [id], onDelete: Restrict)
   documents    LandDocument[]
+  units        LandUnit[]
 
   @@index([tenantId, projectId, status])
   @@index([categoryId])
+  @@index([investorMemberId])
   @@map("land_share_sales")
 }
 
@@ -4564,4 +4596,94 @@ model LandDocument {
   @@index([projectId, entryType, entryId])
   @@index([saleId])
   @@map("land_documents")
+}
+
+/// An investor's stake (shares and the money they put in) moving to another investor or a new person.
+model LandStakeTransfer {
+  id               String                @id @default(cuid())
+  tenantId         String                @map("tenant_id")
+  projectId        String                @map("project_id")
+  sellerMemberId   String                @map("seller_member_id")
+  buyerMemberId    String?               @map("buyer_member_id")
+  shares           Int
+  /// Investment moved from the seller to the buyer; from then on it decides each one's part of payouts.
+  investedAmount   Int?                  @map("invested_amount")
+  /// What the buyer pays the seller. Paid between them, outside the project accounts.
+  price            Int?
+  feeAmount        Int                   @default(0) @map("fee_amount")
+  feePaidBy        LandTransferFeePayer? @map("fee_paid_by")
+  feeAccountId     String?               @map("fee_account_id")
+  feeTransactionId String?               @unique @map("fee_transaction_id")
+  status           LandTransferStatus    @default(requested)
+  note             String?
+  decisionNote     String?               @map("decision_note")
+  requestedById    String                @map("requested_by_id")
+  decidedById      String?               @map("decided_by_id")
+  transferredOn    DateTime?             @db.Date @map("transferred_on")
+  requestKey       String?               @map("request_key")
+  createdAt        DateTime              @default(now()) @map("created_at")
+  updatedAt        DateTime              @updatedAt @map("updated_at")
+
+  project    Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  seller     Member   @relation("LandStakeTransferSeller", fields: [sellerMemberId], references: [id], onDelete: Restrict)
+  buyer      Member?  @relation("LandStakeTransferBuyer", fields: [buyerMemberId], references: [id], onDelete: Restrict)
+  feeAccount Account? @relation(fields: [feeAccountId], references: [id], onDelete: Restrict)
+
+  @@unique([projectId, requestKey])
+  @@index([tenantId, projectId, status])
+  @@index([sellerMemberId])
+  @@index([buyerMemberId])
+  @@map("land_stake_transfers")
+}
+
+/// One flat, shop or plot in a share category. A share buyer gets one unit per share.
+model LandUnit {
+  id           String    @id @default(cuid())
+  tenantId     String    @map("tenant_id")
+  projectId    String    @map("project_id")
+  categoryId   String    @map("category_id")
+  label        String
+  floor        String?
+  sizeSqft     Int?      @map("size_sqft")
+  sortOrder    Int       @default(0) @map("sort_order")
+  saleId       String?   @map("sale_id")
+  drawId       String?   @map("draw_id")
+  allocatedAt  DateTime? @map("allocated_at")
+  handedOverOn DateTime? @db.Date @map("handed_over_on")
+  handoverNote String?   @map("handover_note")
+  createdById  String    @map("created_by_id")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+
+  project  Project             @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  category LandShareCategory   @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  sale     LandShareSale?      @relation(fields: [saleId], references: [id], onDelete: SetNull)
+  draw     LandAllocationDraw? @relation(fields: [drawId], references: [id], onDelete: SetNull)
+
+  @@unique([projectId, label])
+  @@index([tenantId, projectId, categoryId])
+  @@index([saleId])
+  @@map("land_units")
+}
+
+/// A recorded lottery. Its seed and entries let anyone repeat the draw and get the same units.
+model LandAllocationDraw {
+  id         String    @id @default(cuid())
+  tenantId   String    @map("tenant_id")
+  projectId  String    @map("project_id")
+  categoryId String    @map("category_id")
+  seed       String
+  entries    Json
+  results    Json
+  drawnById  String    @map("drawn_by_id")
+  undoneAt   DateTime? @map("undone_at")
+  undoneById String?   @map("undone_by_id")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  project  Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  category LandShareCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  units    LandUnit[]
+
+  @@index([tenantId, projectId, categoryId])
+  @@map("land_allocation_draws")
 }

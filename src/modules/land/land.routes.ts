@@ -1,5 +1,9 @@
 import { Router } from "express";
 import { INVESTOR_LINK_RULE, isLandInvestorOnly } from "./land-investor.js";
+import { inviteBuyer, landTransfersRouter } from "./land-transfers.routes.js";
+import { landUnitsRouter } from "./land-units.routes.js";
+import { landLettersRouter } from "./land-letters.routes.js";
+import { LandNotice, landNotify } from "./land-notify.js";
 import { Prisma } from "@prisma/client";
 import { nanoid } from "nanoid";
 import { z } from "zod";
@@ -12,13 +16,13 @@ import { requireProjectContext } from "../../core/security/auth.context.js";
 import { idParamSchema } from "../../core/validation/common.schemas.js";
 import { validateBody, validateParams, validateQuery } from "../../core/validation/validate.js";
 import { writeAudit } from "../../core/audit/audit.service.js";
-import { notifyProjectMembers } from "../../core/notifications/notification.service.js";
 import { financialTransaction } from "../accounting/transaction.js";
 import { createScheduleWithMemberAmounts } from "../schedules/schedule-creation.service.js";
 import {
   callCreateSchema, categoryCreateSchema, categoryUpdateSchema, distributionCreateSchema, distributionPreviewSchema, documentCreateSchema, documentQuerySchema,
   LAND_PAYOUT_REFERENCE, landSettings, landSettingsSchema, linkSchema, MAX_MONEY, saleCreateSchema, salePaymentSchema, saleUpdateSchema, SalePlanLabel,
-  ShareProjectMode, shareProjectSchema, splitByInvestment, splitContribution, stageCreateSchema, stageUpdateSchema
+  ShareProjectMode, shareProjectSchema, splitByInvestment, splitContribution, stageCreateSchema, stageUpdateSchema,
+  claimDeclineSchema, highestPrice, priceSteps, shareClaimSchema
 } from "./land.policy.js";
 import {
   assertEntry, assertStage, canRecordIncome, landInvestors, landOverview, listCalls, listCategories, listDistributions, listSales, missingDocuments,
@@ -28,6 +32,7 @@ import { assertPersonCapacity, assertProjectCapacity } from "../../core/subscrip
 import { isOrganizationOwner } from "../../core/security/organization-access.js";
 import { normalizedMobile } from "../../core/identity/tenant-accounts.js";
 import { seedMemberDocumentTitles } from "../../core/projects/member-document-titles.js";
+import { dhakaToday } from "../expenses/expense-input.js";
 
 const router = Router();
 // Every member of a land project is an investor: they read the stages, calls, share sales and shareholders,
@@ -39,6 +44,8 @@ router.use(requireProject, requireRoles("any"), asyncHandler(async (req, _res, n
   await requireLandProject(scopeOf(requireProjectContext(req)));
   next();
 }));
+// Stake transfers and buyer invitations, units and their lottery, and generated letters.
+router.use(landTransfersRouter, landUnitsRouter, landLettersRouter);
 
 router.get("/overview", asyncHandler(async (req, res) => {
   const auth = requireProjectContext(req);
@@ -115,11 +122,9 @@ router.post("/calls", requireRoles("approver", "admin"), validateBody(callCreate
     await tx.landLink.create({ data: { ...scope, entryType: "schedule", entryId: schedule.id, stageId: body.stage_id ?? null, purpose: "contribution", splitMethod: body.split_method, createdById: auth.userId } });
   });
   await writeAudit({ ...scope, actorUserId: auth.userId, action: "land.call_created", entityType: "schedule", entityId: result.schedule.id, after: { schedule: result.schedule, split_method: body.split_method, stage_id: body.stage_id ?? null, dues_created: result.duesCreated, auto_applied_total: result.autoAppliedTotal } });
-  try {
-    await notifyProjectMembers({ ...scope, actorUserId: auth.userId, type: "schedule.created", title: "New contribution call", body: `${result.schedule.name} is now available for payment.`, entityType: "schedule", entityId: result.schedule.id });
-  } catch (error) {
-    console.error("[land] failed to announce contribution call", error);
-  }
+  // Investors hear about a new call in the app and by email.
+  await landNotify(scope, { type: LandNotice.CallRaised, roles: ["member"], actorUserId: auth.userId, entityType: "schedule", entityId: result.schedule.id, email: true,
+    title: "New investment call", body: `${result.schedule.name}: Tk ${amounts.total.toLocaleString("en-IN")} in all, due ${result.schedule.dueDate.toISOString().slice(0, 10)}. Open the app to see your share and pay.` });
   return created(res, { ...result.schedule, total_amount: amounts.total, dues_created: result.duesCreated, auto_applied_total: result.autoAppliedTotal });
 }));
 
@@ -182,7 +187,7 @@ router.post("/share-categories", requireRoles("admin"), validateBody(categoryCre
   const auth = requireProjectContext(req), body = categoryCreateSchema.parse(req.body), scope = scopeOf(auth);
   if (await prisma.landShareCategory.findFirst({ where: { ...scope, name: { equals: body.name, mode: "insensitive" } } })) throw conflict("A share category with this name already exists");
   const sortOrder = body.sort_order ?? ((await prisma.landShareCategory.aggregate({ where: scope, _max: { sortOrder: true } }))._max.sortOrder ?? 0) + 10;
-  const category = await prisma.landShareCategory.create({ data: { ...scope, name: body.name, description: body.description || null, sharesForSale: body.shares_for_sale, askingPrice: body.asking_price, sortOrder, createdById: auth.userId } });
+  const category = await prisma.landShareCategory.create({ data: { ...scope, name: body.name, description: body.description || null, sharesForSale: body.shares_for_sale, askingPrice: body.asking_price, priceSteps: body.price_steps ?? [], sortOrder, createdById: auth.userId } });
   await writeAudit({ ...scope, actorUserId: auth.userId, action: "land.share_category_created", entityType: "land_share_category", entityId: category.id, after: category });
   return created(res, (await listCategories(scope)).find((row) => row.id === category.id));
 }));
@@ -195,10 +200,11 @@ router.patch("/share-categories/:id", requireRoles("admin"), validateParams(idPa
   const sold = (await prisma.landShareSale.aggregate({ where: { ...scope, categoryId: before.id, status: "active" }, _sum: { shares: true } }))._sum.shares ?? 0;
   const sharesForSale = body.shares_for_sale ?? before.sharesForSale, askingPrice = body.asking_price ?? before.askingPrice;
   if (sharesForSale < sold) throw badRequest(`${sold} shares in this category are already sold. Shares for sale cannot be less than that.`);
-  if (sharesForSale * askingPrice > MAX_MONEY) throw badRequest("Shares times the asking price is larger than the supported amount");
+  const steps = body.price_steps ?? priceSteps(before.priceSteps);
+  if (sharesForSale * highestPrice(askingPrice, steps) > MAX_MONEY) throw badRequest("Shares times the asking price is larger than the supported amount");
   const category = await prisma.landShareCategory.update({ where: { id: before.id }, data: {
     name: body.name, description: body.description === undefined ? undefined : body.description || null, sharesForSale: body.shares_for_sale, askingPrice: body.asking_price,
-    sortOrder: body.sort_order, isActive: body.is_active
+    priceSteps: body.price_steps, sortOrder: body.sort_order, isActive: body.is_active
   } });
   await writeAudit({ ...scope, actorUserId: auth.userId, action: "land.share_category_updated", entityType: "land_share_category", entityId: category.id, before, after: category });
   return ok(res, (await listCategories(scope)).find((row) => row.id === category.id));
@@ -214,43 +220,123 @@ router.get("/sales/:id", requireRoles("staff", "cashier", "member"), validatePar
   return ok(res, sale);
 }));
 
+/** Throws unless the category (or the project's equal shares) still has this many shares left to sell. */
+async function assertSharesLeft(tx: Prisma.TransactionClient, scope: { tenantId: string; projectId: string }, settings: ReturnType<typeof landSettings>, categoryId: string | null | undefined, shares: number) {
+  const openCategories = await tx.landShareCategory.count({ where: { ...scope, isActive: true } });
+  if (categoryId) {
+    const category = await tx.landShareCategory.findFirst({ where: { ...scope, id: categoryId } });
+    if (!category) throw notFound("Share category not found");
+    if (!category.isActive) throw badRequest(`${category.name} is closed for sale`);
+    const sold = (await tx.landShareSale.aggregate({ where: { ...scope, categoryId: category.id, status: "active" }, _sum: { shares: true } }))._sum.shares ?? 0;
+    if (sold + shares > category.sharesForSale) throw badRequest(`Only ${Math.max(0, category.sharesForSale - sold)} ${category.name} shares are left to sell`);
+  } else if (openCategories) {
+    throw badRequest("Choose a share category for this sale");
+  } else if (settings.sale_total_shares) {
+    const sold = (await tx.landShareSale.aggregate({ where: { ...scope, status: "active" }, _sum: { shares: true } }))._sum.shares ?? 0;
+    if (sold + shares > settings.sale_total_shares) throw badRequest(`Only ${Math.max(0, settings.sale_total_shares - sold)} shares are left to sell`);
+  }
+}
+const lockSales = (tx: Prisma.TransactionClient, projectId: string) => tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`land-sale:${projectId}`}, 0))::text`;
+const isManager = (roles: string[]) => roles.some((role) => role === "owner" || role === "admin");
+
 router.post("/sales", requireRoles("accountant", "approver", "admin"), validateBody(saleCreateSchema), asyncHandler(async (req, res) => {
   const auth = requireProjectContext(req), body = saleCreateSchema.parse(req.body), scope = scopeOf(auth);
   const project = await requireLandProject(scope);
   const settings = landSettings(project.landSettings);
+  // An investor can take shares in their own name, free. Only the owner or an admin gives them.
+  if (body.investor_member_id && !isManager(auth.roles)) throw forbidden("Only the owner or an admin gives investors shares free");
+  const investor = body.investor_member_id ? await prisma.member.findFirst({ where: { ...scope, id: body.investor_member_id, status: "active" } }) : null;
+  if (body.investor_member_id && !investor) throw notFound("Investor not found");
+  const buyer = investor
+    ? { name: investor.name, mobile: investor.mobile as string | null, email: investor.email, address: investor.address }
+    : { name: body.buyer_name!, mobile: body.buyer_mobile || null, email: body.buyer_email || null, address: body.buyer_address || null };
   const total = body.shares * body.price_per_share;
   const shareProjectId = await activeShareProjectId(scope.tenantId, settings.share_project_id);
-  const buyerMobile = body.buyer_mobile ? normalizedMobile(body.buyer_mobile) : null;
+  const buyerMobile = buyer.mobile ? normalizedMobile(buyer.mobile) : null;
   if (shareProjectId && !buyerMobile) throw badRequest("Add the buyer’s mobile number. Buyers join the share project with it.");
   if (shareProjectId && buyerMobile) await assertPersonCapacity(scope.tenantId, { mobile: buyerMobile });
-  const plan = body.plan ?? [{ label: SalePlanLabel.FullPrice, due_date: body.sale_date, amount: total }];
+  const plan = investor ? [] : body.plan ?? [{ label: SalePlanLabel.FullPrice, due_date: body.sale_date, amount: total }];
   const sale = await prisma.$transaction(async (tx) => {
     // One sale at a time per project, so two people cannot sell the last shares twice.
-    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`land-sale:${scope.projectId}`}, 0))::text`;
-    const openCategories = await tx.landShareCategory.count({ where: { ...scope, isActive: true } });
-    if (body.category_id) {
-      const category = await tx.landShareCategory.findFirst({ where: { ...scope, id: body.category_id } });
-      if (!category) throw notFound("Share category not found");
-      if (!category.isActive) throw badRequest(`${category.name} is closed for sale`);
-      const sold = (await tx.landShareSale.aggregate({ where: { ...scope, categoryId: category.id, status: "active" }, _sum: { shares: true } }))._sum.shares ?? 0;
-      if (sold + body.shares > category.sharesForSale) throw badRequest(`Only ${Math.max(0, category.sharesForSale - sold)} ${category.name} shares are left to sell`);
-    } else if (openCategories) {
-      throw badRequest("Choose a share category for this sale");
-    } else if (settings.sale_total_shares) {
-      const sold = (await tx.landShareSale.aggregate({ where: { ...scope, status: "active" }, _sum: { shares: true } }))._sum.shares ?? 0;
-      if (sold + body.shares > settings.sale_total_shares) throw badRequest(`Only ${Math.max(0, settings.sale_total_shares - sold)} shares are left to sell`);
-    }
+    await lockSales(tx, scope.projectId);
+    await assertSharesLeft(tx, scope, settings, body.category_id, body.shares);
     const row = await tx.landShareSale.create({ data: {
-      ...scope, categoryId: body.category_id ?? null, buyerName: body.buyer_name, buyerMobile: body.buyer_mobile || null, buyerEmail: body.buyer_email || null, buyerAddress: body.buyer_address || null,
-      shares: body.shares, pricePerShare: body.price_per_share, totalAmount: total, saleDate: day(body.sale_date), note: body.note, createdById: auth.userId
+      ...scope, categoryId: body.category_id ?? null, buyerName: buyer.name, buyerMobile: buyer.mobile, buyerEmail: buyer.email, buyerAddress: buyer.address, investorMemberId: investor?.id ?? null,
+      shares: body.shares, pricePerShare: body.price_per_share, totalAmount: total, saleDate: day(body.sale_date), note: body.note ?? (investor ? "Taken free by an investor" : undefined), createdById: auth.userId
     } });
-    await tx.landSaleInstallment.createMany({ data: plan.map((item, index) => ({ ...scope, saleId: row.id, label: item.label, amount: item.amount, dueDate: day(item.due_date), sortOrder: (index + 1) * 10 })) });
+    if (plan.length) await tx.landSaleInstallment.createMany({ data: plan.map((item, index) => ({ ...scope, saleId: row.id, label: item.label, amount: item.amount, dueDate: day(item.due_date), sortOrder: (index + 1) * 10 })) });
     if (shareProjectId) await syncBuyerToShareProject(tx, { tenantId: scope.tenantId, shareProjectId, sale: row });
     return row;
   });
-  await writeAudit({ ...scope, actorUserId: auth.userId, action: "land.sale_created", entityType: "land_share_sale", entityId: sale.id, after: { ...sale, plan } });
+  await writeAudit({ ...scope, actorUserId: auth.userId, action: investor ? "land.free_shares_given" : "land.sale_created", entityType: "land_share_sale", entityId: sale.id, after: { ...sale, plan } });
+  // A buyer with an email gets their sign-in to the shareholders' project straight away.
+  if (shareProjectId && sale.buyerEmail && !investor) await inviteBuyer(req, sale.id);
   const [view] = await listSales(scope, sale.id);
   return created(res, view);
+}));
+
+/** An investor asks to take shares in their own name, free. It waits for the owner or an admin. */
+router.post("/sales/claim", requireRoles("member"), validateBody(shareClaimSchema), asyncHandler(async (req, res) => {
+  const auth = requireProjectContext(req), body = shareClaimSchema.parse(req.body), scope = scopeOf(auth);
+  const own = new Set([auth.memberId, ...(auth.memberIds ?? [])].filter(Boolean) as string[]);
+  const memberId = body.member_id ?? auth.memberId;
+  if (!memberId || !own.has(memberId)) throw forbidden("You can only ask for shares in your own name");
+  const investor = await prisma.member.findFirst({ where: { ...scope, id: memberId, status: "active" } });
+  if (!investor) throw notFound("Your investor record was not found");
+  const settings = landSettings((await requireLandProject(scope)).landSettings);
+  const category = body.category_id ? await prisma.landShareCategory.findFirst({ where: { ...scope, id: body.category_id } }) : null;
+  const sale = await prisma.$transaction(async (tx) => {
+    await lockSales(tx, scope.projectId);
+    await assertSharesLeft(tx, scope, settings, body.category_id, body.shares);
+    return tx.landShareSale.create({ data: {
+      ...scope, categoryId: body.category_id ?? null, buyerName: investor.name, buyerMobile: investor.mobile, buyerEmail: investor.email, buyerAddress: investor.address, investorMemberId: investor.id,
+      shares: body.shares, pricePerShare: 0, totalAmount: 0, saleDate: day(dhakaToday()), status: "requested", note: body.note ?? null, createdById: auth.userId
+    } });
+  });
+  await writeAudit({ ...scope, actorUserId: auth.userId, action: "land.free_shares_requested", entityType: "land_share_sale", entityId: sale.id, after: sale });
+  await landNotify(scope, { type: LandNotice.ShareClaimRequested, roles: ["owner", "admin"], actorUserId: auth.userId, entityType: "land_share_sale", entityId: sale.id, email: true,
+    title: "An investor asks for shares", body: `${investor.name} asks to take ${body.shares} ${category ? `${category.name} ` : ""}${body.shares === 1 ? "share" : "shares"} in their own name, free. Approve or decline it in Share sales.` });
+  const [view] = await listSales(scope, sale.id);
+  return created(res, view);
+}));
+
+/** The owner or an admin approves a free-share request: the shares are taken, as long as enough are left. */
+router.post("/sales/:id/approve-claim", requireRoles("admin"), validateParams(idParamSchema), asyncHandler(async (req, res) => {
+  const auth = requireProjectContext(req), scope = scopeOf(auth);
+  const settings = landSettings((await requireLandProject(scope)).landSettings);
+  const shareProjectId = await activeShareProjectId(scope.tenantId, settings.share_project_id);
+  const sale = await prisma.$transaction(async (tx) => {
+    await lockSales(tx, scope.projectId);
+    const claim = await tx.landShareSale.findFirst({ where: { ...scope, id: String(req.params.id) } });
+    if (!claim) throw notFound("Request not found");
+    if (claim.status !== "requested") throw badRequest("This request was already decided");
+    await assertSharesLeft(tx, scope, settings, claim.categoryId, claim.shares);
+    const row = await tx.landShareSale.update({ where: { id: claim.id }, data: { status: "active", saleDate: day(dhakaToday()) } });
+    if (shareProjectId && normalizedMobile(row.buyerMobile)) await syncBuyerToShareProject(tx, { tenantId: scope.tenantId, shareProjectId, sale: row });
+    return row;
+  });
+  await writeAudit({ ...scope, actorUserId: auth.userId, action: "land.free_shares_approved", entityType: "land_share_sale", entityId: sale.id, after: sale });
+  if (sale.investorMemberId) await landNotify(scope, { type: LandNotice.ShareClaimApproved, memberIds: [sale.investorMemberId], actorUserId: auth.userId, entityType: "land_share_sale", entityId: sale.id, email: true,
+    title: "Your shares are yours", body: `${sale.shares} ${sale.shares === 1 ? "share is" : "shares are"} now in your name, free. ${shareProjectId ? "You are in the shareholders' project too." : ""}`.trim() });
+  const [view] = await listSales(scope, sale.id);
+  return ok(res, view);
+}));
+
+/** The owner or an admin declines a request with a reason; the investor who asked may withdraw it. */
+router.post("/sales/:id/decline-claim", validateParams(idParamSchema), asyncHandler(async (req, res) => {
+  const auth = requireProjectContext(req), scope = scopeOf(auth);
+  const claim = await prisma.landShareSale.findFirst({ where: { ...scope, id: String(req.params.id) } });
+  if (!claim || claim.status !== "requested") throw badRequest("Only a waiting request can be declined or withdrawn");
+  const manager = isManager(auth.roles), mine = claim.createdById === auth.userId;
+  if (!manager && !mine) throw forbidden("Only the owner, an admin or the investor who asked can do this");
+  const reason = manager && !mine ? claimDeclineSchema.parse(req.body ?? {}).reason : null;
+  const note = reason ? `Declined: ${reason}` : "Withdrawn by the investor";
+  await prisma.landShareSale.update({ where: { id: claim.id }, data: { status: "cancelled", note: note.slice(0, 500) } });
+  await writeAudit({ ...scope, actorUserId: auth.userId, action: reason ? "land.free_shares_declined" : "land.free_shares_withdrawn", entityType: "land_share_sale", entityId: claim.id, after: { reason } });
+  if (reason && claim.investorMemberId) await landNotify(scope, { type: LandNotice.ShareClaimDeclined, memberIds: [claim.investorMemberId], actorUserId: auth.userId, entityType: "land_share_sale", entityId: claim.id, email: true,
+    title: "Share request declined", body: `Your request for ${claim.shares} ${claim.shares === 1 ? "share" : "shares"} was declined: ${reason}` });
+  const [view] = await listSales(scope, claim.id);
+  return ok(res, view);
 }));
 
 router.patch("/sales/:id", requireRoles("accountant", "approver", "admin"), validateParams(idParamSchema), validateBody(saleUpdateSchema), asyncHandler(async (req, res) => {
@@ -278,7 +364,10 @@ router.patch("/sales/:id", requireRoles("accountant", "approver", "admin"), vali
   const paid = await prisma.landLink.count({ where: { ...scope, saleId: sale.id } });
   if (paid > 0) throw conflict("This sale has payments. Reverse its income entries before cancelling it.");
   const updated = await prisma.$transaction(async (tx) => {
+    // Units go back to the pool, unless one was already handed over.
+    if (await tx.landUnit.findFirst({ where: { ...scope, saleId: sale.id, handedOverOn: { not: null } } })) throw conflict("A unit of this sale was already handed over");
     const row = await tx.landShareSale.update({ where: { id: sale.id }, data: { status: "cancelled" } });
+    await tx.landUnit.updateMany({ where: { ...scope, saleId: sale.id }, data: { saleId: null, drawId: null, allocatedAt: null } });
     await releaseBuyerShares(tx, sale);
     return row;
   });
@@ -367,6 +456,13 @@ router.post("/distributions", requireRoles("admin"), validateBody(distributionCr
     return distribution;
   }, 20_000);
   const [view] = (await listDistributions(scope, auth)).filter((row) => row.id === result.id);
+  // Each investor hears their own amount.
+  const full = (await listDistributions(scope, { roles: ["owner"], memberId: null })).find((row) => row.id === result.id);
+  for (const payout of full?.payouts ?? []) {
+    if (payout.amount <= 0) continue;
+    await landNotify(scope, { type: LandNotice.PayoutMade, memberIds: [payout.member_id], actorUserId: auth.userId, entityType: "land_profit_distribution", entityId: result.id, email: true,
+      title: "Payout made to you", body: `${body.title}: Tk ${payout.amount.toLocaleString("en-IN")} paid to you, your ${payout.share_percent}% of Tk ${body.total_amount.toLocaleString("en-IN")} by what you invested.` });
+  }
   return created(res, view);
 }));
 

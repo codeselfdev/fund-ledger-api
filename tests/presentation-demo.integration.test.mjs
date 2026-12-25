@@ -91,8 +91,12 @@ test('the land demo covers the whole journey: investors, costs, categories, buye
   const { ctx, project } = buildProject(spec, 'tenant', 'land', team, new Date('2026-12-24T12:00:00Z'), { shareProjectId: 'share' });
   const rows = ctx.rows, investors = rows.list('member').filter(m => m.projectId === 'land'), buyers = rows.list('member').filter(m => m.projectId === 'share');
   assert.equal(investors.length, 10);
-  assert.equal(buyers.length, rows.list('landShareSale').length);
-  assert.ok(rows.list('landShareSale').every(sale => buyers.some(b => b.id === sale.fundMemberId && b.shares === sale.shares)));
+  const taken = rows.list('landShareSale').filter(s => (s.status ?? 'active') === 'active');
+  assert.equal(buyers.length, taken.length);
+  assert.ok(taken.every(sale => buyers.some(b => b.id === sale.fundMemberId && b.shares === sale.shares)));
+  // One investor took a share free; another investor's request for one waits for the owner.
+  assert.deepEqual(rows.list('landShareSale').filter(s => s.investorMemberId).map(s => [s.status, s.totalAmount]).sort(), [['active', 0], ['requested', 0]]);
+  assert.ok(rows.list('landShareCategory').some(c => c.priceSteps.length), 'a category has dated price rises');
   assert.equal(project.landSettings.share_project_id, 'share');
   assert.equal(rows.list('landShareCategory').length, 4);
   const payouts = rows.list('landProfitPayout'), round = rows.list('landProfitDistribution')[0];
@@ -101,6 +105,17 @@ test('the land demo covers the whole journey: investors, costs, categories, buye
   assert.ok(payouts.every(p => rows.list('accountTransaction').some(t => t.id === p.transactionId && t.direction === 'money_out' && t.amount === p.amount)));
   const landPaid = rows.list('landLink').filter(l => l.purpose === 'land_price').reduce((n, l) => n + rows.list('expense').find(e => e.id === l.entryId).amount, 0);
   assert.equal(rows.list('expense').filter(e => e.status === 'pending' && e.createdById === team.people.demoMember).length, 1, 'the member login posted one expense waiting for approval');
+  // Units: the shop floor's lottery gave every shop share a unit and one paid-up shop was handed over.
+  const units = rows.list('landUnit'), draw = rows.list('landAllocationDraw')[0], shopSales = rows.list('landShareSale').filter(s => s.categoryId === draw.categoryId);
+  assert.equal(units.length, 20);
+  assert.equal(draw.results.length, shopSales.reduce((n, s) => n + s.shares, 0));
+  assert.ok(shopSales.every(s => units.filter(u => u.saleId === s.id).length === s.shares));
+  assert.equal(units.filter(u => u.handedOverOn).length, 1);
+  // Transfers: one share moved between investors with a fee to the project; one request to sell is waiting.
+  const transfers = rows.list('landStakeTransfer'), done = transfers.find(t => t.status === 'completed');
+  assert.deepEqual(transfers.map(t => t.status ?? 'requested').sort(), ['completed', 'requested']);
+  assert.ok(rows.list('accountTransaction').some(t => t.id === done.feeTransactionId && t.direction === 'money_in' && t.amount === done.feeAmount));
+  assert.equal(rows.list('landShareSale').filter(s => s.buyerInvitedAt).length, 2);
   assert.equal(landPaid, project.landSettings.agreed_price, 'the land is fully paid before profit is shared');
 });
 

@@ -110,38 +110,66 @@ export const linkSchema = z.object({
   purpose: z.enum(LAND_LINK_PURPOSES).default("general")
 }).strict().refine((value) => value.purpose !== "land_price" || value.entry_type === "expense", { message: "Only an expense can be a land price payment", path: ["purpose"] });
 
+/** Dated price rises for a category, e.g. early buyers pay less. Each date once; kept in date order. */
+export const priceStepsSchema = z.array(z.object({ starts_on: dateSchema, price: positiveMoney }).strict()).max(24)
+  .refine((steps) => new Set(steps.map((step) => step.starts_on)).size === steps.length, "Use each date once")
+  .transform((steps) => [...steps].sort((a, b) => a.starts_on.localeCompare(b.starts_on)));
+export type PriceStep = { starts_on: string; price: number };
+
+/** Stored steps, read leniently: anything malformed is left out. */
+export function priceSteps(raw: unknown): PriceStep[] {
+  const parsed = priceStepsSchema.safeParse(raw);
+  return parsed.success ? parsed.data : [];
+}
+/** The price per share on a date: the latest step that has started, otherwise the asking price. */
+export function priceOn(category: { askingPrice: number; priceSteps?: unknown }, date: string) {
+  return priceSteps(category.priceSteps).filter((step) => step.starts_on <= date).at(-1)?.price ?? category.askingPrice;
+}
+/** The next price rise after a date, if any. */
+export function nextPrice(category: { priceSteps?: unknown }, date: string) {
+  return priceSteps(category.priceSteps).find((step) => step.starts_on > date) ?? null;
+}
+const highestPrice = (asking: number, steps: PriceStep[] = []) => Math.max(asking, ...steps.map((step) => step.price));
+
 export const categoryCreateSchema = z.object({
   name: text(80).min(2),
   description: text(500).optional(),
   shares_for_sale: z.number().int().positive().max(1_000_000),
   asking_price: positiveMoney,
+  price_steps: priceStepsSchema.optional(),
   sort_order: z.number().int().min(0).max(100_000).optional()
-}).strict().refine((value) => value.shares_for_sale * value.asking_price <= MAX_MONEY, { message: "Shares times the asking price is larger than the supported amount", path: ["asking_price"] });
+}).strict().refine((value) => value.shares_for_sale * highestPrice(value.asking_price, value.price_steps) <= MAX_MONEY, { message: "Shares times the asking price is larger than the supported amount", path: ["asking_price"] });
 
 export const categoryUpdateSchema = z.object({
   name: text(80).min(2).optional(),
   description: text(500).nullable().optional(),
   shares_for_sale: z.number().int().positive().max(1_000_000).optional(),
   asking_price: positiveMoney.optional(),
+  price_steps: priceStepsSchema.optional(),
   sort_order: z.number().int().min(0).max(100_000).optional(),
   is_active: z.boolean().optional()
 }).strict().refine((value) => Object.keys(value).length > 0, { message: "Nothing to change" });
+export { highestPrice };
 
 const planRowSchema = z.object({ label: text(60).min(1), due_date: dateSchema, amount: positiveMoney }).strict();
 
 export const saleCreateSchema = z.object({
   category_id: z.string().min(1).optional(),
-  buyer_name: text(150).min(2),
+  /** An investor taking shares in their own name, at no cost. Their name and contact come from their investor record. */
+  investor_member_id: z.string().min(1).optional(),
+  buyer_name: text(150).min(2).optional(),
   buyer_mobile: text(30).optional(),
   buyer_email: z.string().trim().toLowerCase().email().max(150).optional(),
   buyer_address: text(300).optional(),
   shares: z.number().int().positive().max(10_000_000),
-  price_per_share: positiveMoney,
+  price_per_share: money,
   sale_date: dateSchema,
   /** The buyer's payment plan: down payment first, then installments. Left out, the full price is due on the sale date. */
   plan: z.array(planRowSchema).min(1).max(240).optional(),
   note: text(500).optional()
 }).strict()
+  .refine((value) => value.investor_member_id || value.buyer_name, { message: "Enter the buyer's name", path: ["buyer_name"] })
+  .refine((value) => value.investor_member_id ? value.price_per_share === 0 && !value.plan : value.price_per_share > 0, { message: "An investor takes shares free, with no price or plan; any other buyer pays a price", path: ["price_per_share"] })
   .refine((value) => value.shares * value.price_per_share <= MAX_MONEY, { message: "The sale total is larger than the supported amount", path: ["price_per_share"] })
   .refine((value) => !value.plan || value.plan.reduce((sum, row) => sum + row.amount, 0) === value.shares * value.price_per_share, { message: "The payment plan must add up to the sale total", path: ["plan"] })
   .refine((value) => !value.plan || value.plan.every((row, i) => i === 0 || row.due_date >= value.plan![i - 1]!.due_date), { message: "Put the payment plan in date order", path: ["plan"] })
@@ -282,6 +310,8 @@ export interface LandTotals {
   cashBalance: number;
   /** Set when the project sells shares by category; replaces the single total and price. */
   categoryPlan?: { totalShares: number; plannedValue: number; unsoldValue: number } | null;
+  /** Shares investors took in their own name, free: sold, but bringing in no money. */
+  freeShares?: number;
 }
 
 const percent = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 1000) / 10 : 0);
@@ -320,7 +350,8 @@ export function landSummary(t: LandTotals) {
       sold_value: t.saleValue,
       collected: t.saleCollected,
       receivable: Math.max(0, t.saleValue - t.saleCollected),
-      sold_percent: percent(t.sharesSold, totalShares)
+      sold_percent: percent(t.sharesSold, totalShares),
+      free_shares: t.freeShares ?? 0
     },
     money: {
       cash_balance: t.cashBalance,
@@ -335,9 +366,11 @@ export function landSummary(t: LandTotals) {
 }
 
 /** Each member's place in the group: agreed shares and what they have actually paid in. */
-export function memberPositions(members: ReadonlyArray<{ id: string; name: string; shares: number; called: number; paid: number; advance: number }>) {
+/** transferred: investment received (+) or handed over (−) in completed stake transfers. */
+export function memberPositions(members: ReadonlyArray<{ id: string; name: string; shares: number; called: number; paid: number; advance: number; transferred?: number }>) {
+  const contributed = (member: (typeof members)[number]) => Math.max(0, member.paid + member.advance + (member.transferred ?? 0));
   const totalShares = members.reduce((sum, member) => sum + Math.max(0, member.shares), 0);
-  const totalPaid = members.reduce((sum, member) => sum + member.paid + member.advance, 0);
+  const totalPaid = members.reduce((sum, member) => sum + contributed(member), 0);
   return members.map((member) => ({
     member_id: member.id,
     name: member.name,
@@ -347,8 +380,9 @@ export function memberPositions(members: ReadonlyArray<{ id: string; name: strin
     paid: member.paid,
     advance: member.advance,
     outstanding: Math.max(0, member.called - member.paid),
-    contributed: member.paid + member.advance,
-    contribution_percent: percent(member.paid + member.advance, totalPaid)
+    transferred: member.transferred ?? 0,
+    contributed: contributed(member),
+    contribution_percent: percent(contributed(member), totalPaid)
   }));
 }
 
@@ -427,3 +461,12 @@ export function profitSummary(t: {
   };
 }
 
+
+/** An investor asks to take shares in their own name, free. The owner or an admin approves it. */
+export const shareClaimSchema = z.object({
+  member_id: z.string().min(1).optional(),
+  category_id: z.string().min(1).optional(),
+  shares: z.number().int().positive().max(10_000),
+  note: text(500).optional()
+}).strict();
+export const claimDeclineSchema = z.object({ reason: text(500).min(2) }).strict();

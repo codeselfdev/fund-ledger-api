@@ -2,6 +2,7 @@
 import { addDays, addMonths, date, json, keys, newId, weekday, type DemoContext } from "./core.js";
 import { buildMemberLedger, community, recordExpense, recordIncome, recordTransfer } from "./member-ledger.js";
 import { buildSalePlan, DEFAULT_LAND_STAGES, LAND_EXPENSE_CATEGORIES, LAND_PAYOUT_REFERENCE, splitByInvestment } from "../../modules/land/land.policy.js";
+import { drawUnits, TRANSFER_FEE_SOURCE } from "../../modules/land/land-extras.policy.js";
 import { demoMobile } from "./roster.js";
 import { drawSlip } from "./slips.js";
 
@@ -147,6 +148,10 @@ export const LAND_SHARE_PROJECT = { name: "Meghna Green Shareholders", address: 
 export const LAND_DEMO_INVESTORS = [0, 2, 5, 15, 16, 26, 28, 31, 34, 35] as const;
 /** Roster position of the separate investor login: Farzana Haque, a land investor only (the member login is position 0). */
 export const LAND_DEMO_INVESTOR_LOGIN = 2;
+/** The demo's lottery seed, so the shop units land the same way on every run. */
+export const LAND_DEMO_DRAW_SEED = "6d656768-6e61-2067-7265-656e2064656d";
+/** Fee on the demo's completed stake transfer, recorded as project income. */
+export const LAND_DEMO_TRANSFER_FEE = 15_000;
 
 type LandCategory = typeof LAND_EXPENSE_CATEGORIES[number];
 /** Files each demo land cost under one of the standard land expense categories, by the start of its title. */
@@ -199,7 +204,9 @@ export function landDevelopment(ctx: DemoContext) {
   rows.add("landLink", { ...scope, entryType: "expense", entryId: fromInvestor.id, stageId: stages[1]!.id, purpose: "general", createdById: people.demoInvestor ?? people.demoMember });
   // Shares are sold by category, each with its own count and asking price; buyers pay a down payment, then installments.
   const shareProjectId = ctx.links.shareProjectId;
-  const shareCategories = LAND_DEMO_CATEGORIES.map(([name, description, sharesForSale, askingPrice], n) => rows.add("landShareCategory", { ...scope, name, description, sharesForSale, askingPrice, sortOrder: (n + 1) * 10, createdById: people.owner, createdAt: ctx.at(addDays(today, -30)) }));
+  // Early buyers pay less: the shops and large flats go up on set dates.
+  const priceRises: Array<Array<{ starts_on: string; price: number }>> = [[{ starts_on: addDays(today, 45), price: 500_000 }], [{ starts_on: addDays(today, 30), price: 1_100_000 }], [], []];
+  const shareCategories = LAND_DEMO_CATEGORIES.map(([name, description, sharesForSale, askingPrice], n) => rows.add("landShareCategory", { ...scope, name, description, sharesForSale, askingPrice, priceSteps: json(priceRises[n] ?? []), sortOrder: (n + 1) * 10, createdById: people.owner, createdAt: ctx.at(addDays(today, -30)) }));
   const buyers: Array<[string, number, number, number, number, number, number[]]> = [ // buyer, category, shares, days ago, down payment %, installments (every 2 months), payments
     ["Shamsul Alam Traders", 0, 3, 26, 30, 3, [600_000, 400_000]], ["Nadia Rahman", 0, 1, 22, 30, 3, [450_000]], ["Green Valley Mart", 0, 2, 18, 30, 3, [300_000]],
     ["Omar Faruk", 0, 1, 14, 30, 3, [200_000, 100_000]], ["Rupali Fashion House", 0, 2, 10, 30, 3, []],
@@ -219,6 +226,33 @@ export function landDevelopment(ctx: DemoContext) {
     const agreement = ctx.attach(`share-agreement-${n + 1}.png`, "land_document", people.accountant, drawSlip({ issuer: "Meghna Green Land", title: "Share sale agreement", subtitle: "Placeholder document", amount: total, stamp: "SAMPLE · DEMO", rows: [["Buyer", buyerName], ["Category", category.name!], ["Shares", String(shares)], ["Date", sold], ["Status", "Signed"]] }), ctx.at(sold));
     rows.add("landDocument", { ...scope, fileId: agreement, title: `Share sale agreement · ${buyerName}`, category: "sale_agreement", saleId: sale.id, stageId: stages[8]!.id, documentDate: date(sold), note: "Placeholder for demonstration", uploadedById: people.accountant, createdAt: ctx.at(sold) });
   });
+  // An investor took a large flat in their own name, free; the demo investor login asks for an extra large flat.
+  const keeper = investors.find((member, m) => member && m !== 0 && m !== LAND_DEMO_INVESTOR_LOGIN);
+  if (keeper) {
+    const taken = addDays(today, -4), sale = rows.add("landShareSale", { ...scope, categoryId: shareCategories[1]!.id, buyerName: keeper.name!, buyerMobile: keeper.mobile!, buyerAddress: keeper.address ?? null, investorMemberId: keeper.id,
+      shares: 1, pricePerShare: 0, totalAmount: 0, saleDate: date(taken), status: "active", note: "Taken free by an investor", createdById: people.owner, createdAt: ctx.at(taken) });
+    if (shareProjectId) sale.fundMemberId = rows.add("member", { tenantId: scope.tenantId, projectId: shareProjectId, name: keeper.name!, mobile: keeper.mobile!, address: keeper.address ?? null, shares: 1, status: "active", createdAt: ctx.at(taken) }).id;
+  }
+  const claimant = people.demoInvestor ? investors[LAND_DEMO_INVESTOR_LOGIN] : investors[0];
+  if (claimant) rows.add("landShareSale", { ...scope, categoryId: shareCategories[2]!.id, buyerName: claimant.name!, buyerMobile: claimant.mobile!, buyerAddress: claimant.address ?? null, investorMemberId: claimant.id,
+    shares: 1, pricePerShare: 0, totalAmount: 0, saleDate: date(today), status: "requested", note: "For my parents to live in", createdById: people.demoInvestor ?? people.demoMember, createdAt: ctx.at(addDays(today, -1), "18:00") });
+  // The first buyers gave an email; two have their sign-in invitation to the shareholders' project.
+  const demoSales = rows.list("landShareSale");
+  ["shamsul.traders@example.com", "nadia.rahman@example.com", "greenvalley.mart@example.com"].forEach((email, n) => {
+    const sale = demoSales[n]!; sale.buyerEmail = email;
+    if (n < 2) sale.buyerInvitedAt = ctx.at(addDays(today, -(n + 2)), "11:00");
+  });
+  // Units: the shop floor has its units and a finished lottery, with one shop handed over; the large flats have
+  // their units waiting for a lottery; the bigger flats and the penthouse have none yet.
+  const shopUnits = Array.from({ length: 12 }, (_, i) => rows.add("landUnit", { ...scope, categoryId: shareCategories[0]!.id, label: `Shop G-${String(i + 1).padStart(2, "0")}`, floor: "Ground", sizeSqft: 220, sortOrder: i + 1, createdById: people.owner, createdAt: ctx.at(addDays(today, -9)) }));
+  ["3A", "3B", "4A", "4B", "5A", "5B", "6A", "6B"].forEach((flat, i) => rows.add("landUnit", { ...scope, categoryId: shareCategories[1]!.id, label: `Flat ${flat}`, floor: `Floor ${flat[0]}`, sizeSqft: 1450, sortOrder: i + 1, createdById: people.owner, createdAt: ctx.at(addDays(today, -9)) }));
+  const shopBuyers = demoSales.filter(sale => sale.categoryId === shareCategories[0]!.id).map(sale => ({ sale_id: sale.id, buyer: sale.buyerName!, tickets: sale.shares! }));
+  const drawnOn = addDays(today, -7), freeShops = shopUnits.map(unit => ({ id: unit.id, label: unit.label! }));
+  const lottery = drawUnits({ seed: LAND_DEMO_DRAW_SEED, entries: shopBuyers, units: freeShops });
+  const draw = rows.add("landAllocationDraw", { ...scope, categoryId: shareCategories[0]!.id, seed: LAND_DEMO_DRAW_SEED, entries: json({ buyers: shopBuyers, units: freeShops }), results: json(lottery.results), drawnById: people.owner, createdAt: ctx.at(drawnOn, "12:00") });
+  for (const row of lottery.results) Object.assign(shopUnits.find(unit => unit.id === row.unit_id)!, { saleId: row.sale_id, drawId: draw.id, allocatedAt: ctx.at(drawnOn, "12:00") });
+  const paidUp = demoSales.find(sale => sale.buyerName === "Nadia Rahman")!;
+  Object.assign(shopUnits.find(unit => unit.saleId === paidUp.id)!, { handedOverOn: date(addDays(today, -2)), handoverNote: "Keys and meter readings handed over" });
   for (const [title, category, stage, i] of [["Sale agreement with land seller", "sale_agreement", 0, 0], ["Mutation khatian copy", "mutation_khatian", 7, 1], ["Digital survey map", "survey_map", 2, 1], ["Soil test report", "soil_test", 2, 1], ["Concept plan, market and residence", "concept_plan", 3, 2], ["Architectural drawings, set A", "architectural_drawing", 4, 3], ["Lawyer's title opinion", "legal", 7, 4]] as const) {
     const day = after(i, 12) < today ? after(i, 12) : today;
     const fileId = ctx.attach(`${category}.png`, "land_document", people.accountant, drawSlip({ issuer: "Meghna Green Land", title, subtitle: "Placeholder document", amount: 0, stamp: "SAMPLE · DEMO", rows: [["Project", "Meghna Green Land"], ["Document", title], ["Date", day], ["Mouza", "Char Isapur (fictional)"], ["Dag", "000/00"], ["Status", "On file"]] }), ctx.at(day));
@@ -234,6 +268,20 @@ export function landDevelopment(ctx: DemoContext) {
     ctx.move({ id: transactionId, accountId: bank, direction: "money_out", amount: row.amount, at: ctx.at(paidOn, "15:00"), referenceType: LAND_PAYOUT_REFERENCE, referenceId: round.id, description: `First return from share sales · ${row.name}`, by: people.owner, occurredOn: date(paidOn) });
     rows.add("landProfitPayout", { ...scope, distributionId: round.id, memberId: row.id, investedAmount: row.invested, shareBasisPoints: row.basis_points, amount: row.amount, transactionId });
   }
+  // An investor who left handed one share and its investment to another investor, paying a fee to the project;
+  // the demo investor login has a request to sell waiting for the owner.
+  const owes = (m: number) => dues[m]!.reduce((n, due) => n + Math.max(0, due.amount! - (due.waivedAmount ?? 0) - (due.paidAmount ?? 0)), 0);
+  const settled = investors.flatMap((member, m) => member && m !== 0 && m !== LAND_DEMO_INVESTOR_LOGIN && owes(m) === 0 ? [{ member, m }] : []);
+  const from = settled.find(row => row.member.shares! >= 2), to = settled.find(row => row !== from);
+  if (from && to) {
+    const share = Math.floor(invested.find(row => row.id === from.member.id)!.invested / from.member.shares!), movedOn = addDays(today, -2);
+    const fee = recordIncome(ctx, { source: TRANSFER_FEE_SOURCE, description: `${TRANSFER_FEE_SOURCE}: 1 share from ${from.member.name} to ${to.member.name}, paid by the buyer`, amount: LAND_DEMO_TRANSFER_FEE, day: movedOn, accountId: bank });
+    from.member.shares! -= 1; to.member.shares! += 1;
+    rows.add("landStakeTransfer", { ...scope, sellerMemberId: from.member.id, buyerMemberId: to.member.id, shares: 1, investedAmount: share, price: Math.round(share * 1.3), feeAmount: LAND_DEMO_TRANSFER_FEE, feePaidBy: "buyer", feeAccountId: bank, feeTransactionId: fee,
+      status: "completed", note: "Moving abroad; sold to a fellow investor", requestedById: people.owner, decidedById: people.owner, transferredOn: date(movedOn), createdAt: ctx.at(movedOn, "16:00") });
+  }
+  const askingId = people.demoInvestor ? investors[LAND_DEMO_INVESTOR_LOGIN] : investors[0];
+  if (askingId) rows.add("landStakeTransfer", { ...scope, sellerMemberId: askingId.id, shares: 1, price: 1_250_000, note: "Need funds for a family wedding; happy to sell to anyone the group approves", requestedById: people.demoInvestor ?? people.demoMember, createdAt: ctx.at(addDays(today, -1), "10:30") });
   community(ctx, {
     notices: [["Land registration date", "Registration is planned for next month. Please send your ID copy to the office."], ["Shops and flats are on sale", "Twelve shares are sold across the market floor, flats and the penthouse. Investors can refer buyers to the office."], ["Boundary wall completed", "The first part of the boundary wall is finished."]],
     events: [["Members' meeting on the concept plan", "Final concept plan, share sale progress and the balance to the seller", "Community hall, Mohammadpur", 9], ["Land visit for new share buyers", "Bus leaves the office at 9 am", "Meghna Green Land, Sonargaon", 5, "09:00"], ["Meeting with the lawyer", "Deed search result and registration steps", "Ain Sheba Chambers (demo)", -16, "15:00"]],

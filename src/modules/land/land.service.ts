@@ -1,8 +1,9 @@
 import { Prisma, type Role } from "@prisma/client";
 import { prisma } from "../../core/prisma/client.js";
 import { forbidden, notFound } from "../../core/http/api-error.js";
-import { DEFAULT_LAND_STAGES, landSettings, landSummary, memberPositions, LAND_EXPENSE_CATEGORIES, profitSummary, salePlanStatus, SalePlanLabel, splitByInvestment } from "./land.policy.js";
+import { DEFAULT_LAND_STAGES, landSettings, landSummary, memberPositions, LAND_EXPENSE_CATEGORIES, nextPrice, priceOn, priceSteps, profitSummary, salePlanStatus, SalePlanLabel, splitByInvestment } from "./land.policy.js";
 import { normalizedMobile, tenantAccounts } from "../../core/identity/tenant-accounts.js";
+import { transferredBalances } from "./land-extras.policy.js";
 import { dhakaToday } from "../expenses/expense-input.js";
 
 type Scope = { tenantId: string; projectId: string };
@@ -42,11 +43,12 @@ export async function canRecordIncome(tenantId: string, roles: Role[]) {
 
 const sumBy = <T>(rows: T[], pick: (row: T) => number) => rows.reduce((sum, row) => sum + pick(row), 0);
 
-type CategoryRow = { id: string; sharesForSale: number; askingPrice: number; isActive: boolean };
+type CategoryRow = { id: string; sharesForSale: number; askingPrice: number; isActive: boolean; priceSteps?: unknown };
 type SoldRow = { shares: number; totalAmount: number; categoryId: string | null };
 
 /** Share counts and values when shares are sold by category. Null when the project sells one equal share. */
-export function categoryPlan(categories: CategoryRow[], activeSales: SoldRow[]) {
+/** Unsold shares are valued at each category's price today (price rises included). */
+export function categoryPlan(categories: CategoryRow[], activeSales: SoldRow[], today = dhakaToday()) {
   if (!categories.length) return null;
   let totalShares = 0, plannedValue = 0, unsoldValue = 0;
   for (const category of categories) {
@@ -55,8 +57,9 @@ export function categoryPlan(categories: CategoryRow[], activeSales: SoldRow[]) 
     // A closed category sells nothing more: only what it already sold counts.
     const unsold = category.isActive ? Math.max(0, category.sharesForSale - soldShares) : 0;
     totalShares += soldShares + unsold;
-    plannedValue += soldValue + unsold * category.askingPrice;
-    unsoldValue += unsold * category.askingPrice;
+    const price = priceOn(category, today);
+    plannedValue += soldValue + unsold * price;
+    unsoldValue += unsold * price;
   }
   // Sales made before categories existed still count as sold.
   const uncategorised = activeSales.filter((sale) => !sale.categoryId || !categories.some((c) => c.id === sale.categoryId));
@@ -71,12 +74,14 @@ export async function listCategories(scope: Scope) {
     prisma.landShareCategory.findMany({ where: scope, orderBy: [{ isActive: "desc" }, { sortOrder: "asc" }, { createdAt: "asc" }] }),
     prisma.landShareSale.findMany({ where: { ...scope, status: "active", categoryId: { not: null } }, select: { categoryId: true, shares: true, totalAmount: true } })
   ]);
+  const today = dhakaToday();
   return categories.map((category) => {
     const sold = sales.filter((sale) => sale.categoryId === category.id);
     const soldShares = sumBy(sold, (sale) => sale.shares);
     return {
       id: category.id, name: category.name, description: category.description, shares_for_sale: category.sharesForSale,
       asking_price: category.askingPrice, sort_order: category.sortOrder, is_active: category.isActive,
+      price_steps: priceSteps(category.priceSteps), current_price: priceOn(category, today), next_price: nextPrice(category, today),
       sold_shares: soldShares, available_shares: category.isActive ? Math.max(0, category.sharesForSale - soldShares) : 0,
       sold_value: sumBy(sold, (sale) => sale.totalAmount), buyers: sold.length
     };
@@ -94,7 +99,7 @@ export async function landOverview(scope: Scope, viewer: { roles: Role[]; member
     prisma.deposit.findMany({ where: { ...scope, status: "confirmed", allocate: "advance" }, select: { memberId: true, amount: true, refundedAmount: true, allocations: { select: { amount: true } } } }),
     prisma.expense.findMany({ where: { ...scope, status: { in: ["pending", "approved", "paid"] } }, select: { id: true, amount: true, status: true } }),
     prisma.accountTransaction.findMany({ where: { ...scope, referenceType: "income", direction: "money_in", reversedAt: null }, select: { id: true, amount: true } }),
-    prisma.landShareSale.findMany({ where: { ...scope, status: "active" }, select: { id: true, shares: true, totalAmount: true, categoryId: true } }),
+    prisma.landShareSale.findMany({ where: { ...scope, status: "active" }, select: { id: true, shares: true, totalAmount: true, categoryId: true, investorMemberId: true } }),
     prisma.account.findMany({ where: scope, select: { balance: true } }),
     prisma.member.findMany({ where: { ...scope, status: "active" }, select: { id: true, name: true, shares: true }, orderBy: { createdAt: "asc" } }),
     prisma.landDocument.groupBy({ by: ["stageId"], where: { ...scope, deletedAt: null }, _count: true })
@@ -123,7 +128,8 @@ export async function landOverview(scope: Scope, viewer: { roles: Role[]; member
     saleValue: sumBy(sales, (row) => row.totalAmount),
     saleCollected: sumBy(incomes.filter((row) => saleIncomeIds.has(row.id)), (row) => row.amount),
     cashBalance: sumBy(accounts, (row) => row.balance),
-    categoryPlan: categoryPlan(categories, sales)
+    categoryPlan: categoryPlan(categories, sales),
+    freeShares: sumBy(sales.filter((row) => row.investorMemberId), (row) => row.shares)
   });
 
   const docCount = new Map(documents.map((row) => [row.stageId, row._count]));
@@ -144,13 +150,15 @@ export async function landOverview(scope: Scope, viewer: { roles: Role[]; member
     };
   });
 
+  const moved = await transferredAmounts(prisma, scope);
   const positions = memberPositions(members.map((member) => {
     const memberDues = dues.filter((row) => row.memberId === member.id);
     return {
       id: member.id, name: member.name, shares: member.shares,
       called: sumBy(memberDues, (row) => row.amount - row.waivedAmount),
       paid: sumBy(memberDues, (row) => row.paidAmount),
-      advance: sumBy(advances.filter((row) => row.memberId === member.id), remainingAdvance)
+      advance: sumBy(advances.filter((row) => row.memberId === member.id), remainingAdvance),
+      transferred: moved.get(member.id) ?? 0
     };
   }));
   const own = new Set([viewer.memberId, ...(viewer.memberIds ?? [])].filter(Boolean) as string[]);
@@ -212,7 +220,7 @@ export async function listCalls(scope: Scope) {
 export async function listSales(scope: Scope, onlyId?: string) {
   const where = onlyId ? { ...scope, id: onlyId } : scope;
   const [sales, links, incomes, documents] = await Promise.all([
-    prisma.landShareSale.findMany({ where, orderBy: [{ saleDate: "desc" }, { createdAt: "desc" }], include: { category: { select: { id: true, name: true } }, installments: { orderBy: [{ sortOrder: "asc" }, { dueDate: "asc" }] } } }),
+    prisma.landShareSale.findMany({ where, orderBy: [{ saleDate: "desc" }, { createdAt: "desc" }], include: { category: { select: { id: true, name: true } }, installments: { orderBy: [{ sortOrder: "asc" }, { dueDate: "asc" }] }, units: { select: { id: true, label: true, handedOverOn: true } } } }),
     prisma.landLink.findMany({ where: { ...scope, entryType: "income", purpose: "share_sale", ...(onlyId ? { saleId: onlyId } : {}) } }),
     prisma.accountTransaction.findMany({ where: { ...scope, referenceType: "income", direction: "money_in", reversedAt: null }, select: { id: true, amount: true, occurredOn: true, createdAt: true, description: true, account: { select: { name: true } } } }),
     prisma.landDocument.groupBy({ by: ["saleId"], where: { ...scope, deletedAt: null, saleId: onlyId ?? { not: null } }, _count: true })
@@ -226,7 +234,8 @@ export async function listSales(scope: Scope, onlyId?: string) {
     const collected = sumBy(payments, (row) => row.amount);
     const saleDate = sale.saleDate.toISOString().slice(0, 10);
     // Sales made before payment plans existed owe the full price from the sale date.
-    const plan = sale.installments.length
+    // A free investor share has nothing to pay.
+    const plan = sale.investorMemberId ? [] : sale.installments.length
       ? sale.installments.map((row) => ({ id: row.id, label: row.label, due_date: row.dueDate.toISOString().slice(0, 10), amount: row.amount }))
       : [{ label: SalePlanLabel.FullPrice as string, due_date: saleDate, amount: sale.totalAmount }];
     const active = sale.status === "active", status = salePlanStatus(plan, collected, today);
@@ -238,6 +247,9 @@ export async function listSales(scope: Scope, onlyId?: string) {
       collected, receivable: active ? Math.max(0, sale.totalAmount - collected) : 0,
       due_now: active ? status.due_now : 0, overdue: active ? status.overdue : 0, next_due: active ? status.next_due : null,
       plan: status.rows, documents: docCount.get(sale.id) ?? 0, share_member_id: sale.fundMemberId,
+      buyer_invited_at: sale.buyerInvitedAt?.toISOString() ?? null,
+      investor_member_id: sale.investorMemberId,
+      units: [...sale.units].sort((a, b) => a.label.localeCompare(b.label, "en", { numeric: true })).map((unit) => ({ id: unit.id, label: unit.label, handed_over_on: unit.handedOverOn?.toISOString().slice(0, 10) ?? null })),
       payments: payments.map((row) => ({ id: row.id, amount: row.amount, account_name: row.account.name, date: (row.occurredOn ?? row.createdAt).toISOString().slice(0, 10), note: row.description }))
     };
   });
@@ -278,7 +290,13 @@ export async function assertStage(db: Db, scope: Scope, stageId: string | null |
 /* ───────────── Investors, profit distribution and the share project ───────────── */
 
 /** Each active investor and what they have put in: contributions paid plus advance still held. */
+/** Investment moved by completed stake transfers, per member. */
+export async function transferredAmounts(db: Db, scope: Scope) {
+  return transferredBalances(await db.landStakeTransfer.findMany({ where: { ...scope, status: "completed" }, select: { sellerMemberId: true, buyerMemberId: true, investedAmount: true } }));
+}
+
 export async function landInvestors(db: Db, scope: Scope) {
+  const moved = await transferredAmounts(db, scope);
   const [members, dues, advances] = await Promise.all([
     db.member.findMany({ where: { ...scope, status: "active" }, select: { id: true, name: true, shares: true }, orderBy: { createdAt: "asc" } }),
     db.due.findMany({ where: scope, select: { memberId: true, paidAmount: true } }),
@@ -286,8 +304,9 @@ export async function landInvestors(db: Db, scope: Scope) {
   ]);
   return members.map((member) => ({
     ...member,
-    invested: sumBy(dues.filter((row) => row.memberId === member.id), (row) => row.paidAmount)
+    invested: Math.max(0, sumBy(dues.filter((row) => row.memberId === member.id), (row) => row.paidAmount)
       + sumBy(advances.filter((row) => row.memberId === member.id), (row) => Math.max(0, row.amount - row.refundedAmount - sumBy(row.allocations, (a) => a.amount)))
+      + (moved.get(member.id) ?? 0))
   }));
 }
 
