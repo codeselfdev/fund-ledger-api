@@ -1,7 +1,8 @@
 import { Router } from "express";
 import { z } from "zod";
 import { asyncHandler } from "../../core/http/async-handler.js";
-import { conflict, notFound } from "../../core/http/api-error.js";
+import { conflict, forbidden, notFound } from "../../core/http/api-error.js";
+import { isLandInvestorOnly, isLandProject } from "../land/land-investor.js";
 import { created, ok } from "../../core/http/response.js";
 import { prisma } from "../../core/prisma/client.js";
 import { requireProject, requireRoles } from "../../core/security/auth.middleware.js";
@@ -20,8 +21,10 @@ const updateSchema = z.object({
   is_active: z.boolean().optional()
 });
 
-router.get("/", requireProject, requireRoles("staff", "cashier"), asyncHandler(async (req, res) => {
+router.get("/", requireProject, requireRoles("staff", "cashier", "member"), asyncHandler(async (req, res) => {
   const auth = requireProjectContext(req);
+  // Land investors pick a category when they post an expense; members of other projects don't post expenses.
+  if (isLandInvestorOnly(auth.roles) && !auth.menuRouteGranted && !await isLandProject(prisma, { tenantId: auth.tenantId, projectId: auth.projectId })) throw forbidden();
   const rows = await prisma.expenseCategoryDef.findMany({
     where: { tenantId: auth.tenantId, projectId: auth.projectId },
     orderBy: [{ isActive: "desc" }, { name: "asc" }]

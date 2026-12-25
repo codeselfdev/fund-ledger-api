@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { INVESTOR_LINK_RULE, isLandInvestorOnly } from "./land-investor.js";
 import { Prisma } from "@prisma/client";
 import { nanoid } from "nanoid";
 import { z } from "zod";
@@ -29,6 +30,8 @@ import { normalizedMobile } from "../../core/identity/tenant-accounts.js";
 import { seedMemberDocumentTitles } from "../../core/projects/member-document-titles.js";
 
 const router = Router();
+// Every member of a land project is an investor: they read the stages, calls, share sales and shareholders,
+// and add documents (removing only their own). Money-moving actions stay with the team.
 const day = (value: string) => new Date(`${value}T00:00:00Z`);
 const scopeOf = (auth: { tenantId: string; projectId: string }) => ({ tenantId: auth.tenantId, projectId: auth.projectId });
 
@@ -92,7 +95,7 @@ router.patch("/stages/:id", requireRoles("approver", "admin"), validateParams(id
   return ok(res, stage);
 }));
 
-router.get("/calls", requireRoles("staff", "cashier"), asyncHandler(async (req, res) => {
+router.get("/calls", requireRoles("staff", "cashier", "member"), asyncHandler(async (req, res) => {
   return ok(res, await listCalls(scopeOf(requireProjectContext(req))));
 }));
 
@@ -138,8 +141,14 @@ async function callAmounts(scope: { tenantId: string; projectId: string }, body:
   return { total, rows: rows.map((row) => ({ member_id: row.memberId, name: nameOf.get(row.memberId)?.name ?? "", shares: nameOf.get(row.memberId)?.shares ?? 0, amount: row.amount })) };
 }
 
-router.put("/links", requireRoles("accountant", "approver", "admin"), validateBody(linkSchema), asyncHandler(async (req, res) => {
+router.put("/links", requireRoles("accountant", "approver", "admin", "member"), validateBody(linkSchema), asyncHandler(async (req, res) => {
   const auth = requireProjectContext(req), body = linkSchema.parse(req.body), scope = scopeOf(auth);
+  // An investor puts an expense they posted on its stage while it waits for approval; the team tags everything else.
+  if (isLandInvestorOnly(auth.roles)) {
+    const own = body.entry_type === "expense" && body.purpose === "general"
+      && await prisma.expense.findFirst({ where: { ...scope, id: body.entry_id, createdById: auth.userId, status: "pending" }, select: { id: true } });
+    if (!own) throw forbidden(INVESTOR_LINK_RULE);
+  }
   await assertEntry(prisma, scope, body.entry_type, body.entry_id);
   await assertStage(prisma, scope, body.stage_id);
   const where = { projectId_entryType_entryId: { projectId: auth.projectId, entryType: body.entry_type, entryId: body.entry_id } };
@@ -159,13 +168,13 @@ router.put("/links", requireRoles("accountant", "approver", "admin"), validateBo
   return ok(res, { entry_type: link.entryType, entry_id: link.entryId, stage_id: link.stageId, purpose: link.purpose });
 }));
 
-router.get("/links", requireRoles("staff", "cashier"), asyncHandler(async (req, res) => {
+router.get("/links", requireRoles("staff", "cashier", "member"), asyncHandler(async (req, res) => {
   const auth = requireProjectContext(req);
   const links = await prisma.landLink.findMany({ where: scopeOf(auth) });
   return ok(res, links.map((link) => ({ entry_type: link.entryType, entry_id: link.entryId, stage_id: link.stageId, purpose: link.purpose, sale_id: link.saleId })));
 }));
 
-router.get("/share-categories", requireRoles("staff", "cashier"), asyncHandler(async (req, res) => {
+router.get("/share-categories", requireRoles("staff", "cashier", "member"), asyncHandler(async (req, res) => {
   return ok(res, await listCategories(scopeOf(requireProjectContext(req))));
 }));
 
@@ -195,11 +204,11 @@ router.patch("/share-categories/:id", requireRoles("admin"), validateParams(idPa
   return ok(res, (await listCategories(scope)).find((row) => row.id === category.id));
 }));
 
-router.get("/sales", requireRoles("staff", "cashier"), asyncHandler(async (req, res) => {
+router.get("/sales", requireRoles("staff", "cashier", "member"), asyncHandler(async (req, res) => {
   return ok(res, await listSales(scopeOf(requireProjectContext(req))));
 }));
 
-router.get("/sales/:id", requireRoles("staff", "cashier"), validateParams(idParamSchema), asyncHandler(async (req, res) => {
+router.get("/sales/:id", requireRoles("staff", "cashier", "member"), validateParams(idParamSchema), asyncHandler(async (req, res) => {
   const [sale] = await listSales(scopeOf(requireProjectContext(req)), req.params.id);
   if (!sale) throw notFound("Share sale not found");
   return ok(res, sale);
@@ -425,9 +434,10 @@ router.get("/documents", validateQuery(documentQuerySchema), asyncHandler(async 
   })));
 }));
 
-router.post("/documents", requireRoles("accountant", "approver", "cashier", "admin"), validateBody(documentCreateSchema), asyncHandler(async (req, res) => {
+router.post("/documents", requireRoles("accountant", "approver", "cashier", "admin", "member"), validateBody(documentCreateSchema), asyncHandler(async (req, res) => {
   const auth = requireProjectContext(req), body = documentCreateSchema.parse(req.body), scope = scopeOf(auth);
-  const file = await prisma.upload.findFirst({ where: { ...scope, id: body.file_id, deletedAt: null }, select: { id: true } });
+  // An investor files only what they uploaded themselves.
+  const file = await prisma.upload.findFirst({ where: { ...scope, id: body.file_id, deletedAt: null, ...(isLandInvestorOnly(auth.roles) ? { userId: auth.userId } : {}) }, select: { id: true } });
   if (!file) throw notFound("Upload the file first");
   await assertStage(prisma, scope, body.stage_id);
   if (body.entry_type && body.entry_id) await assertEntry(prisma, scope, body.entry_type, body.entry_id);
@@ -437,7 +447,7 @@ router.post("/documents", requireRoles("accountant", "approver", "cashier", "adm
   return created(res, document);
 }));
 
-router.delete("/documents/:id", requireRoles("accountant", "approver", "cashier", "admin"), validateParams(idParamSchema), asyncHandler(async (req, res) => {
+router.delete("/documents/:id", requireRoles("accountant", "approver", "cashier", "admin", "member"), validateParams(idParamSchema), asyncHandler(async (req, res) => {
   const auth = requireProjectContext(req), scope = scopeOf(auth);
   const document = await prisma.landDocument.findFirst({ where: { ...scope, id: req.params.id, deletedAt: null } });
   if (!document) throw notFound("Document not found");
@@ -449,7 +459,7 @@ router.delete("/documents/:id", requireRoles("accountant", "approver", "cashier"
   return ok(res, { id: document.id, removed: true });
 }));
 
-router.get("/missing-documents", requireRoles("staff", "cashier"), asyncHandler(async (req, res) => {
+router.get("/missing-documents", requireRoles("staff", "cashier", "member"), asyncHandler(async (req, res) => {
   return ok(res, await missingDocuments(scopeOf(requireProjectContext(req))));
 }));
 

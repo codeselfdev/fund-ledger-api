@@ -55,6 +55,10 @@ test('arguments are checked and amounts are written in taka words', () => {
   assert.throws(() => parseArgs(['--owner-email=a@b.co', '--member-email=A@b.co']), /different/);
   assert.throws(() => parseArgs(['--owner-email=a@b.co', '--member-email=c@b.co', '--aply']), /Unknown option/);
   assert.equal(parseArgs(['--owner-email=a@b.co', '--member-email=c@b.co']).apply, false);
+  assert.equal(parseArgs(['--owner-email=a@b.co', '--member-email=c@b.co']).investorEmail, undefined);
+  assert.equal(parseArgs(['--owner-email=a@b.co', '--member-email=c@b.co', '--investor-email=Inv@b.co']).investorEmail, 'inv@b.co');
+  assert.throws(() => parseArgs(['--owner-email=a@b.co', '--member-email=c@b.co', '--investor-email=C@b.co']), /email address of its own/);
+  assert.throws(() => parseArgs(['--owner-email=a@b.co', '--member-email=c@b.co', '--investor-email=nope']), /investor email is not a valid/);
   assert.equal(takaInWords(12_75_450), 'Twelve Lakh Seventy Five Thousand Four Hundred Fifty');
 });
 
@@ -69,6 +73,16 @@ test('apply writes once, a rerun changes nothing and other organizations are unt
     assert.equal(await prisma.project.count({ where: { tenantId: other.id } }), 0);
     assert.equal(await prisma.notification.count(), 0); assert.equal(await prisma.billingMessage.count(), 0);
     await assert.rejects(run({ ...options, ownerEmail: 'someone@example.com' }, () => {}), /other login emails/);
+    // The investor login can be added to the organization later; it opens the land project only, as one investor.
+    const withInvestor = { ...options, investorEmail: 'investor@example.com' };
+    await run(withInvestor, () => {});
+    const login = await prisma.user.findUnique({ where: { email: 'investor@example.com' } }), account = await prisma.tenantUser.findFirst({ where: { userId: login.id } });
+    const memberships = await prisma.projectMembership.findMany({ where: { userId: account.id }, include: { project: true, member: true } });
+    assert.deepEqual(memberships.map(m => [m.project.projectType, m.role, m.member?.name]), [['land_development', 'member', 'Farzana Haque']]);
+    const afterInvestor = await counts();
+    await run(withInvestor, () => {}); assert.deepEqual(await counts(), afterInvestor);
+    await run(options, () => {}); assert.deepEqual(await counts(), afterInvestor, 'leaving the option out later changes nothing');
+    await assert.rejects(run({ ...options, investorEmail: 'other@example.com' }, () => {}), /already signs in as investor@example.com/);
   } finally { await prisma.$disconnect(); }
 });
 
@@ -86,5 +100,16 @@ test('the land demo covers the whole journey: investors, costs, categories, buye
   assert.equal(payouts.reduce((n, p) => n + p.amount, 0), round.totalAmount);
   assert.ok(payouts.every(p => rows.list('accountTransaction').some(t => t.id === p.transactionId && t.direction === 'money_out' && t.amount === p.amount)));
   const landPaid = rows.list('landLink').filter(l => l.purpose === 'land_price').reduce((n, l) => n + rows.list('expense').find(e => e.id === l.entryId).amount, 0);
+  assert.equal(rows.list('expense').filter(e => e.status === 'pending' && e.createdById === team.people.demoMember).length, 1, 'the member login posted one expense waiting for approval');
   assert.equal(landPaid, project.landSettings.agreed_price, 'the land is fully paid before profit is shared');
+});
+
+test('the investor login is a land investor of its own and posts the expense waiting for approval', async () => {
+  const { LAND_DEMO_INVESTORS, LAND_DEMO_INVESTOR_LOGIN } = await import('../dist/scripts/presentation-demo/funded-projects.js');
+  assert.ok(LAND_DEMO_INVESTORS.includes(LAND_DEMO_INVESTOR_LOGIN)); assert.notEqual(LAND_DEMO_INVESTOR_LOGIN, 0);
+  const withInvestor = { ...team, people: { ...team.people, demoInvestor: 'i' } };
+  const { ctx } = buildProject(PROJECTS.find(p => p.type === 'land_development'), 'tenant', 'land', withInvestor, new Date('2026-12-24T12:00:00Z'), { shareProjectId: 'share' });
+  const posted = ctx.rows.list('expense').filter(e => e.createdById === 'i');
+  assert.deepEqual(posted.map(e => [e.title, e.status]), [['Site guard for December', 'pending']]);
+  assert.ok(ctx.rows.list('landLink').some(l => l.entryId === posted[0].id && l.createdById === 'i'));
 });

@@ -145,6 +145,8 @@ export const LAND_SHARE_PROJECT = { name: "Meghna Green Shareholders", address: 
 
 /** Roster positions of the land project's investors. A small group buys land together, so the demo keeps ten. */
 export const LAND_DEMO_INVESTORS = [0, 2, 5, 15, 16, 26, 28, 31, 34, 35] as const;
+/** Roster position of the separate investor login: Farzana Haque, a land investor only (the member login is position 0). */
+export const LAND_DEMO_INVESTOR_LOGIN = 2;
 
 type LandCategory = typeof LAND_EXPENSE_CATEGORIES[number];
 /** Files each demo land cost under one of the standard land expense categories, by the start of its title. */
@@ -192,6 +194,9 @@ export function landDevelopment(ctx: DemoContext) {
   }
   const pending = recordExpense(ctx, { title: "Plan approval application fee", amount: 145_000, day: addDays(today, -1), vendor: "Approval authority (demo)", category: landCategory("Plan approval"), kind: "services", accountId: bank, status: "pending" });
   rows.add("landLink", { ...scope, entryType: "expense", entryId: pending.id, stageId: stages[6]!.id, purpose: "general", createdById: people.accountant });
+  // The demo investor posted this one; it waits for the owner or an admin before it reaches the accounts.
+  const fromInvestor = recordExpense(ctx, { title: "Site guard for December", amount: 45_000, day: addDays(today, -2), vendor: "Site staff", category: landCategory("Land caretaker"), kind: "services", accountId: cash, status: "pending", by: { userId: people.demoInvestor ?? people.demoMember, label: "Investor" } });
+  rows.add("landLink", { ...scope, entryType: "expense", entryId: fromInvestor.id, stageId: stages[1]!.id, purpose: "general", createdById: people.demoInvestor ?? people.demoMember });
   // Shares are sold by category, each with its own count and asking price; buyers pay a down payment, then installments.
   const shareProjectId = ctx.links.shareProjectId;
   const shareCategories = LAND_DEMO_CATEGORIES.map(([name, description, sharesForSale, askingPrice], n) => rows.add("landShareCategory", { ...scope, name, description, sharesForSale, askingPrice, sortOrder: (n + 1) * 10, createdById: people.owner, createdAt: ctx.at(addDays(today, -30)) }));

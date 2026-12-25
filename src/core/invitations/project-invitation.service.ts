@@ -33,7 +33,18 @@ type ProjectInvitationEmailInput = ProjectInvitationLinkInput & {
   invitationLink: string;
   appDownloadLink: string;
   otpEmailed?: boolean;
+  /** How the role reads to the invitee, e.g. "investor" for a member of a land project. */
+  roleLabel?: string;
+  portalDescription?: string;
 };
+
+export const LAND_INVESTOR_PORTAL_DESCRIPTION = "After signing in, you can follow the project stage by stage, add your investment, see every expense and shareholder, post expenses for an admin to approve, and add or view project documents.";
+
+/** Words for the invitation, so a land project's members are invited as investors. */
+export function invitationWording(projectType: string, role: Role): { roleLabel: string; portalDescription?: string } {
+  if (projectType === "land_development" && role === "member") return { roleLabel: "investor", portalDescription: LAND_INVESTOR_PORTAL_DESCRIPTION };
+  return { roleLabel: role };
+}
 
 function publicApiOrigin(req?: Request) {
   if (env.googleOAuth.publicApiUrl) return env.googleOAuth.publicApiUrl.replace(/\/$/, "");
@@ -103,10 +114,11 @@ export function buildProjectInvitationSummary(input: {
   inviteeName: string;
   projectName: string;
   role: Role;
+  roleLabel?: string;
   phoneOtpAvailable?: boolean;
 }) {
   const signInMethod = input.phoneOtpAvailable === false ? "Google" : "Google or phone OTP";
-  return `${input.inviteeName} has been added to ${input.projectName} as ${input.role}. They can open the invitation link, download the app if needed, and sign in with ${signInMethod}.`;
+  return `${input.inviteeName} has been added to ${input.projectName} as ${input.roleLabel ?? input.role}. They can open the invitation link, download the app if needed, and sign in with ${signInMethod}.`;
 }
 
 export function projectSignInOptions(phoneOtpAvailable: boolean) {
@@ -118,7 +130,8 @@ export function projectSignInOptions(phoneOtpAvailable: boolean) {
 export async function sendProjectInvitationEmail(input: ProjectInvitationEmailInput): Promise<boolean> {
   const safeName = escapeHtml(input.inviteeName);
   const safeProjectName = escapeHtml(input.projectName);
-  const safeRole = escapeHtml(input.role);
+  const roleLabel = input.roleLabel ?? input.role;
+  const safeRole = escapeHtml(roleLabel);
   const safeInvitationLink = escapeHtml(input.invitationLink);
   const safeDownloadLink = escapeHtml(input.appDownloadLink);
   const safeEmail = input.email ? escapeHtml(input.email) : "";
@@ -129,9 +142,9 @@ export async function sendProjectInvitationEmail(input: ProjectInvitationEmailIn
       : "You can request a fresh OTP code from the app when signing in with your phone."
     : "Sign in with the Google account associated with this invitation.";
 
-  const portalDescription = input.role === "employee"
+  const portalDescription = input.portalDescription ?? (input.role === "employee"
     ? "After signing in, open your project to check in and out, view your assigned work, payslips, leave, bills and provident fund."
-    : "After signing in, you can view the project, shares, dues, and payment activity.";
+    : "After signing in, you can view the project, shares, dues, and payment activity.");
   const googleText = input.email
     ? `Google: continue with the Google account for ${input.email}.`
     : "Google: continue with the Gmail or Google account shared with the project admin.";
@@ -142,7 +155,7 @@ export async function sendProjectInvitationEmail(input: ProjectInvitationEmailIn
     text: [
       `Hi ${input.inviteeName},`,
       "",
-      `You have been added to ${input.projectName} as ${input.role}.`,
+      `You have been added to ${input.projectName} as ${roleLabel}.`,
       `Download or open the app: ${input.appDownloadLink}`,
       `Invitation link: ${input.invitationLink}`,
       "",

@@ -21,7 +21,8 @@ import {
   buildProjectInvitationLink,
   buildProjectInvitationSummary,
   resolveAppDownloadLink,
-  sendProjectInvitationEmail
+  sendProjectInvitationEmail,
+  invitationWording
 } from "../../core/invitations/project-invitation.service.js";
 import {
   assertMemberCanExit,
@@ -637,6 +638,7 @@ router.post("/import", requireProject, requireRoles("owner", "accountant", "admi
         tenantId: auth.tenantId,
         projectId: auth.projectId,
         role: "member",
+        ...invitationWording(project.projectType, "member"),
         mobile: candidate.mobile,
         email: candidate.email,
         memberId: candidate.memberId,
@@ -891,6 +893,7 @@ router.post("/", requireProject, requireRoles("owner", "accountant", "admin"), v
     memberId: result.member.id
   });
   const appDownloadLink = resolveAppDownloadLink(memberLink);
+  const wording = invitationWording(project.projectType, "member");
   let invitationEmailSent = false;
   if (result.user.email) {
     try {
@@ -901,6 +904,7 @@ router.post("/", requireProject, requireRoles("owner", "accountant", "admin"), v
         tenantId: auth.tenantId,
         projectId: auth.projectId,
         role: "member",
+        ...wording,
         mobile: result.user.mobile,
         email: result.user.email,
         memberId: result.member.id,
@@ -933,7 +937,8 @@ router.post("/", requireProject, requireRoles("owner", "accountant", "admin"), v
     onboardingSummary: buildProjectInvitationSummary({
       inviteeName: result.member.name,
       projectName: project.name,
-      role: "member"
+      role: "member",
+      roleLabel: wording.roleLabel
     })
   });
 }));

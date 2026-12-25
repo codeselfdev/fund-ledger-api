@@ -25,6 +25,7 @@ before(async () => {
   prisma.accountTransaction.findMany = async ({ where }) => { queries.push(where); return matches(tx, where) ? [tx] : []; };
   prisma.account.findMany = async () => [];
   prisma.upload.findFirst = async () => null;
+  prisma.project.findFirst = async () => null; // not a land project, so members only read expenses
   const app = express(); app.use(express.json());
   app.use((req, _res, next) => {
     req.auth = { tenantId: 'tenant', projectId: req.header('x-project') || 'project', userId: 'viewer', memberId: 'self', roles: [req.header('x-role') || 'member'] }; next();

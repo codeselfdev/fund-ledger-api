@@ -2,7 +2,10 @@
  * Trusted operator CLI: create the presentation demo organization with realistic data in every project type.
  * Dry run by default; pass --apply to write. Run on the backend host.
  *
- *   npm run demo:seed -- --owner-email=you@example.com --member-email=you+member@example.com [--only=fund_shares,construction] [--apply]
+ *   npm run demo:seed -- --owner-email=you@example.com --member-email=you+member@example.com [--investor-email=you+investor@example.com] [--only=fund_shares,construction] [--apply]
+ *
+ * --investor-email adds a login for one land investor (Farzana Haque) that opens only the land project.
+ * It can be added later to an organization that already exists.
  *
  * Only ever writes inside its own organization (slug below); no other organization is read or changed.
  * Each project is written in one transaction and marked, so a rerun finishes what is missing and never
@@ -20,11 +23,11 @@ import { saveSubscription } from "../core/subscription/subscription.repository.j
 import { enabled as instituteEnabled } from "../modules/institute/institute.policy.js";
 import { accounting, billing, institute, payroll, type DocumentCounter } from "./presentation-demo/business-projects.js";
 import { DemoContext, addMonths, date, dhakaToday, json, newId, type People } from "./presentation-demo/core.js";
-import { construction, fundShares, landDevelopment, LAND_SHARE_PROJECT } from "./presentation-demo/funded-projects.js";
-import { DEMO_MEMBER_NAME, demoMobile } from "./presentation-demo/roster.js";
+import { construction, fundShares, landDevelopment, LAND_DEMO_INVESTOR_LOGIN, LAND_SHARE_PROJECT } from "./presentation-demo/funded-projects.js";
+import { DEMO_MEMBER_NAME, demoMobile, ROSTER } from "./presentation-demo/roster.js";
 
 export const DEMO_TENANT = { name: "Fund Nesta Presentation", slug: "fund-nesta-presentation", documentPrefix: "FNP" };
-enum DemoAction { TenantCreated = "presentation_demo.created", ProjectSeeded = "presentation_demo.seeded", ShareProjectCreated = "presentation_demo.share_project" }
+enum DemoAction { TenantCreated = "presentation_demo.created", ProjectSeeded = "presentation_demo.seeded", ShareProjectCreated = "presentation_demo.share_project", InvestorLoginCreated = "presentation_demo.investor_login" }
 type Teacher = { id: string; name: string };
 type Team = { people: People; teachers: Teacher[] };
 type ProjectData = Omit<Prisma.ProjectUncheckedUpdateInput, "id" | "tenantId">;
@@ -42,18 +45,21 @@ export const PROJECTS: Spec[] = [
 ];
 const TEACHERS = ["Rowshan Ara", "Delwar Hossain", "Mahmuda Khatun", "Shariful Islam", "Sabina Yasmin"];
 
-const usage = "Usage: npm run demo:seed -- --owner-email=you@example.com --member-email=you+member@example.com [--only=type,type] [--apply]";
+const usage = "Usage: npm run demo:seed -- --owner-email=you@example.com --member-email=you+member@example.com [--investor-email=you+investor@example.com] [--only=type,type] [--apply]";
 export function parseArgs(args: string[]) {
   const option = (name: string) => args.find(arg => arg.startsWith(`--${name}=`))?.slice(name.length + 3).trim();
-  const unknown = args.filter(arg => !/^--(apply|owner-email=.+|member-email=.+|only=.+)$/.test(arg));
+  const unknown = args.filter(arg => !/^--(apply|owner-email=.+|member-email=.+|investor-email=.+|only=.+)$/.test(arg));
   if (unknown.length) throw new Error(`Unknown option: ${unknown.join(" ")}\n${usage}`);
   const email = z.string().email(), owner = email.safeParse(option("owner-email")?.toLowerCase()), member = email.safeParse(option("member-email")?.toLowerCase());
   if (!owner.success || !member.success) throw new Error(`Give two email addresses that can receive a login code.\n${usage}`);
   if (owner.data === member.data) throw new Error("The admin and the demo member need different email addresses. A Gmail address with +member works.");
+  const investorOption = option("investor-email"), investor = investorOption === undefined ? undefined : email.safeParse(investorOption.toLowerCase());
+  if (investor && !investor.success) throw new Error(`The investor email is not a valid address.\n${usage}`);
+  if (investor?.data && [owner.data, member.data].includes(investor.data)) throw new Error("The demo investor needs an email address of its own. A Gmail address with +investor works.");
   const only = option("only")?.split(",").map(v => v.trim()), known = PROJECTS.map(p => p.type as string);
   const wrong = only?.filter(type => !known.includes(type)) ?? [];
   if (wrong.length) throw new Error(`Unknown project type: ${wrong.join(", ")}. Choose from ${known.join(", ")}.`);
-  return { apply: args.includes("--apply"), ownerEmail: owner.data, memberEmail: member.data, only };
+  return { apply: args.includes("--apply"), ownerEmail: owner.data, memberEmail: member.data, investorEmail: investor?.data, only };
 }
 type Options = ReturnType<typeof parseArgs>;
 
@@ -67,20 +73,28 @@ async function findDemoTenant() {
   const seeded = new Set((await prisma.activity.findMany({ where: { tenantId: tenant.id, action: DemoAction.ProjectSeeded }, select: { projectId: true } })).map(row => row.projectId));
   // The land project's share project is a second fund project; it is never the Fund / Shares demo itself.
   const shareProjects = new Set((await prisma.activity.findMany({ where: { tenantId: tenant.id, action: DemoAction.ShareProjectCreated }, select: { projectId: true } })).map(row => row.projectId));
-  return { id: tenant.id, team, projects: tenant.projects.filter(p => !shareProjects.has(p.id)).map(p => ({ id: p.id, type: p.projectType, seeded: seeded.has(p.id) })) };
+  // The investor login is added on its own, so it can come to an organization created before it existed.
+  const investorMarker = await prisma.activity.findFirst({ where: { tenantId: tenant.id, action: DemoAction.InvestorLoginCreated }, orderBy: { createdAt: "asc" } });
+  const investor = investorMarker?.after as unknown as InvestorLogin | undefined;
+  if (investor) team.people = { ...team.people, demoInvestor: investor.userId };
+  return { id: tenant.id, team, investorEmail: investor?.email, projects: tenant.projects.filter(p => !shareProjects.has(p.id)).map(p => ({ id: p.id, type: p.projectType, seeded: seeded.has(p.id) })) };
+}
+
+type InvestorLogin = { userId: string; email: string };
+
+/** Demo numbers belong to this command, so logins left over from a deleted demo organization are reused. */
+async function demoAccount(tx: Prisma.TransactionClient, tenantId: string, name: string, mobile: string, email?: string) {
+  const byMobile = await tx.user.findUnique({ where: { mobile } });
+  const existing = email ? await tx.user.findUnique({ where: { email } }) : byMobile;
+  if (existing && !existing.isActive) throw new Error(`The login ${email ?? mobile} is switched off`);
+  const identity = existing ?? await tx.user.create({ data: { name, email, mobile: byMobile ? undefined : mobile } });
+  return (await tx.tenantUser.upsert({ where: { tenantId_userId: { tenantId, userId: identity.id } }, create: { tenantId, userId: identity.id }, update: {} })).id;
 }
 
 async function createTenant(options: Options, now: Date) {
   await prisma.$transaction(async tx => {
     const tenantId = newId();
-    /** Demo numbers belong to this command, so staff left over from a deleted demo organization are reused. */
-    const account = async (name: string, mobile: string, email?: string) => {
-      const byMobile = await tx.user.findUnique({ where: { mobile } });
-      const existing = email ? await tx.user.findUnique({ where: { email } }) : byMobile;
-      if (existing && !existing.isActive) throw new Error(`The login ${email ?? mobile} is switched off`);
-      const identity = existing ?? await tx.user.create({ data: { name, email, mobile: byMobile ? undefined : mobile } });
-      return (await tx.tenantUser.create({ data: { tenantId, userId: identity.id } })).id;
-    };
+    const account = (name: string, mobile: string, email?: string) => demoAccount(tx, tenantId, name, mobile, email);
     await tx.tenant.create({ data: { id: tenantId, ...DEMO_TENANT, currency: "BDT" } });
     const people: People = {
       owner: await account("Raihan Chowdhury", demoMobile(10), options.ownerEmail), accountant: await account("Farhana Akter", demoMobile(11)),
@@ -123,6 +137,35 @@ async function ensureLandShareProject(tenantId: string, team: Team) {
   }, { timeout: 30_000 });
 }
 
+/** Adds the investor login once: an account for the land investor at LAND_DEMO_INVESTOR_LOGIN, with the given email. */
+async function createInvestorLogin(tenantId: string, email: string, team: Team) {
+  const investor = ROSTER[LAND_DEMO_INVESTOR_LOGIN]!;
+  await prisma.$transaction(async tx => {
+    if (await tx.activity.findFirst({ where: { tenantId, action: DemoAction.InvestorLoginCreated } })) return;
+    const userId = await demoAccount(tx, tenantId, investor.name, investor.mobile, email);
+    const login: InvestorLogin = { userId, email };
+    await tx.activity.create({ data: { tenantId, actorUserId: team.people.owner, action: DemoAction.InvestorLoginCreated, entityType: "tenant_user", entityId: userId, after: json(login) } });
+  }, { isolationLevel: "Serializable", timeout: 30_000 });
+}
+
+/**
+ * Links the investor login to its investor in the land project and lets it into that project only, as a member
+ * (every land member is an investor). Safe to run again; refuses an investor record that has another login.
+ */
+async function linkInvestorLogin(tenantId: string, projectId: string, userId: string) {
+  const investor = ROSTER[LAND_DEMO_INVESTOR_LOGIN]!;
+  return prisma.$transaction(async tx => {
+    const member = await tx.member.findFirst({ where: { tenantId, projectId, mid: investor.mid } });
+    if (!member) return `investor login not linked: ${investor.name} is not in the land project`;
+    if (member.userId && member.userId !== userId) throw new Error(`${investor.name} in the land project already has another login. Nothing was changed.`);
+    if (!member.userId) await tx.member.update({ where: { id: member.id }, data: { userId } });
+    const membership = await tx.projectMembership.findUnique({ where: { projectId_userId_role: { projectId, userId, role: "member" } } });
+    if (!membership) await tx.projectMembership.create({ data: { tenantId, projectId, userId, role: "member", memberId: member.id } });
+    else if (membership.memberId !== member.id) await tx.projectMembership.update({ where: { id: membership.id }, data: { memberId: member.id } });
+    return `investor login is ${investor.name} (${investor.mid}) in the land project`;
+  }, { timeout: 30_000 });
+}
+
 export function buildProject(spec: Spec, tenantId: string, projectId: string, team: Team, now: Date, links: DemoContext["links"] = {}) {
   const ctx = new DemoContext(tenantId, projectId, team.people, dhakaToday(now), now), counter: DocumentCounter = { prefix: DEMO_TENANT.documentPrefix, next: new Map() };
   ctx.links = links;
@@ -161,9 +204,12 @@ export async function run(options: Options, log: (line: string) => void = consol
   log(`Database ${host}${pathname} · files ${getStorageMode()}${env.nodeEnv ? ` · ${env.nodeEnv}` : ""} · data as of ${dhakaToday(now)}`);
   let tenant = await findDemoTenant();
   if (tenant && (tenant.team.ownerEmail !== options.ownerEmail || tenant.team.memberEmail !== options.memberEmail)) throw new Error("The demo organization already exists with other login emails. Use the same emails to finish it.");
+  if (tenant?.investorEmail && options.investorEmail && tenant.investorEmail !== options.investorEmail) throw new Error(`The demo investor already signs in as ${tenant.investorEmail}. Use that --investor-email, or leave it out.`);
   if (!tenant && options.apply) { await createTenant(options, now); tenant = await findDemoTenant(); }
+  if (tenant && options.apply && options.investorEmail && !tenant.investorEmail) { await createInvestorLogin(tenant.id, options.investorEmail, tenant.team); tenant = await findDemoTenant(); }
   log(tenant ? `Organization "${DEMO_TENANT.name}" (${DEMO_TENANT.slug})` : `Will create organization "${DEMO_TENANT.name}" (${DEMO_TENANT.slug})`);
-  const team: Team = tenant?.team ?? { people: { owner: "owner", accountant: "accountant", approver: "approver", demoMember: "member" }, teachers: TEACHERS.map((name, i) => ({ id: `teacher${i}`, name })) };
+  const team: Team = tenant?.team ?? { people: { owner: "owner", accountant: "accountant", approver: "approver", demoMember: "member", ...(options.investorEmail ? { demoInvestor: "investor" } : {}) }, teachers: TEACHERS.map((name, i) => ({ id: `teacher${i}`, name })) };
+  if (!options.apply && options.investorEmail && !tenant?.investorEmail) log(`Will add the investor login ${options.investorEmail} (${ROSTER[LAND_DEMO_INVESTOR_LOGIN]!.name}, land project only)`);
   for (const spec of chosen) {
     const existing = tenant?.projects.find(p => p.type === spec.type);
     if (existing?.seeded) { log(`  ${spec.name} [${spec.type}] already filled, left as it is`); continue; }
@@ -171,7 +217,13 @@ export async function run(options: Options, log: (line: string) => void = consol
     if (options.apply && tenant) log(`  ${spec.name} [${spec.type}] created: ${await seedProject(spec, tenant.id, await ensureProject(tenant.id, spec, team), team, now)}`);
     else log(`  ${spec.name} [${spec.type}] would get: ${summary(buildProject(spec, "preview", "preview-project", team, now, spec.type === "land_development" ? { shareProjectId: "preview-share-project" } : {}).ctx)}`);
   }
-  log(options.apply ? `Done. Sign in with an email code: admin ${options.ownerEmail}, member ${options.memberEmail}` : "Preview only, nothing was written. Add --apply to create it.");
+  // Linked after the land project exists, whether it was filled now or earlier.
+  const investorEmail = tenant?.investorEmail;
+  if (options.apply && tenant && team.people.demoInvestor) {
+    const land = await prisma.project.findFirst({ where: { tenantId: tenant.id, projectType: "land_development", isActive: true }, select: { id: true } });
+    log(land ? `  ${await linkInvestorLogin(tenant.id, land.id, team.people.demoInvestor)}` : "  investor login waits for the land project: add --only=land_development");
+  }
+  log(options.apply ? `Done. Sign in with an email code: admin ${options.ownerEmail}, member ${options.memberEmail}${investorEmail ? `, investor ${investorEmail}` : ""}` : "Preview only, nothing was written. Add --apply to create it.");
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

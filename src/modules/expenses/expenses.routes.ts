@@ -2,6 +2,7 @@ import { tenantAccounts } from "../../core/identity/tenant-accounts.js";
 import { submitDraftExpense } from './expense-submit.service.js';
 import { financialTransaction } from '../accounting/transaction.js';
 import { canReviewExpense } from './expense-review-policy.js';
+import { canDecideInvestorExpense, INVESTOR_EXPENSE_NEEDS_ADMIN, isLandInvestorOnly, isLandProject, landInvestorUserIds } from '../land/land-investor.js';
 import { priorBillRequest } from './recurring-expenses.service.js';
 import { stepDue } from './recurring-expenses.policy.js';
 import { Router } from "express";
@@ -102,9 +103,14 @@ async function getExpenseApprovalFlow(tenantId: string) {
   return progress?.expenseApprovalFlow ?? "accountant_and_approver";
 }
 
-router.post("/", requireProject, requireRoles("owner", "staff", "cashier"), validateBody(expenseBodySchema), asyncHandler(async (req, res) => {
+router.post("/", requireProject, requireRoles("owner", "staff", "cashier", "member"), validateBody(expenseBodySchema), asyncHandler(async (req, res) => {
   const auth = requireProjectContext(req);
   const body = req.body as z.infer<typeof expenseBodySchema>;
+  // Investors in a land project may post one-off expenses; they wait as pending for an owner or admin.
+  if (isLandInvestorOnly(auth.roles) && !auth.menuRouteGranted) {
+    if (!await isLandProject(prisma, { tenantId: auth.tenantId, projectId: auth.projectId })) throw forbidden();
+    if (body.repeat) throw badRequest("Investors post one-off expenses. An admin sets up repeating bills.");
+  }
   const approvalFlow = await getExpenseApprovalFlow(auth.tenantId);
 
   let vendorName = body.vendor ?? null;
@@ -274,7 +280,9 @@ router.get("/", requireProject, requireRoles("staff", "member"), validateQuery(e
     },
     orderBy: [{ expenseDate: "desc" }, { createdAt: "desc" }]
   });
-  return ok(res, expenses);
+  // Mark what investors posted, so the app shows that only an owner or admin decides it.
+  const investors = await landInvestorUserIds(prisma, { tenantId: auth.tenantId, projectId: auth.projectId }, [...new Set(expenses.map((row) => row.createdById))]);
+  return ok(res, expenses.map((row) => ({ ...row, postedByInvestor: investors.has(row.createdById) })));
 }));
 
 router.get("/by-category", requireProject, requireRoles("owner", "staff", "member"), validateQuery(expenseQuerySchema), asyncHandler(async (req, res) => {
@@ -327,6 +335,7 @@ router.post("/:id/approve", requireProject, requireRoles("accountant", "approver
     where: { id, tenantId: auth.tenantId, projectId: auth.projectId }
   });
   if (!before) throw notFound("Expense not found");
+  if (!canDecideInvestorExpense(auth.roles) && (await landInvestorUserIds(prisma, { tenantId: auth.tenantId, projectId: auth.projectId }, [before.createdById])).size) throw forbidden(INVESTOR_EXPENSE_NEEDS_ADMIN);
   if (approvalFlow === "accountant_only") {
     if (!canReviewExpense(auth.roles, approvalFlow)) {
       throw forbidden("Only an accountant can verify this expense in the current approval flow");
@@ -441,6 +450,7 @@ router.post("/:id/reject", requireProject, requireRoles("accountant", "approver"
     where: { id, tenantId: auth.tenantId, projectId: auth.projectId }
   });
   if (!before) throw notFound("Expense not found");
+  if (!canDecideInvestorExpense(auth.roles) && (await landInvestorUserIds(prisma, { tenantId: auth.tenantId, projectId: auth.projectId }, [before.createdById])).size) throw forbidden(INVESTOR_EXPENSE_NEEDS_ADMIN);
   if (approvalFlow === "accountant_only") {
     if (!canReviewExpense(auth.roles, approvalFlow)) {
       throw forbidden("Only an accountant can reject this expense in the current approval flow");

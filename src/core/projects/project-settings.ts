@@ -29,8 +29,10 @@ export function resolveDepositRoute(mode: PortalSettings["deposit_review"], hasA
 }
 export async function projectDepositRoute(tenantId: string, projectId: string) {
   const [project, accountant] = await Promise.all([
-    prisma.project.findFirstOrThrow({ where: { id: projectId, tenantId }, select: { portalSettings: true } }),
+    prisma.project.findFirstOrThrow({ where: { id: projectId, tenantId }, select: { portalSettings: true, projectType: true } }),
     prisma.projectMembership.findFirst({ where: { tenantId, projectId, role: "accountant", isActive: true, user: { isActive: true } }, select: { id: true } })
   ]);
+  // An investor's money in a land project waits for the owner or an admin, whoever else is on the team.
+  if (project.projectType === "land_development") return "admin";
   return resolveDepositRoute(normalizePortalSettings(project.portalSettings).deposit_review, Boolean(accountant));
 }

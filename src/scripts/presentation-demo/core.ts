@@ -61,7 +61,9 @@ export class Rows {
 }
 
 /* ---------- context handed to each project builder ---------- */
-export type People = { owner: string; accountant: string; approver: string; demoMember: string };
+export type People = { owner: string; accountant: string; approver: string; demoMember: string;
+  /** The separate land investor login (--investor-email), when one was asked for. */
+  demoInvestor?: string };
 export type DemoFile = { storageKey: string; buffer: Buffer; contentType: string };
 export type Movement = {
   accountId: string; direction: TransactionDirection; amount: number; at: Date; referenceType: string; referenceId: string; description: string; by: string;

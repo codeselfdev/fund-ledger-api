@@ -168,7 +168,9 @@ function followUps(ctx: DemoContext, members: Array<string | null>, owed: number
   if (members[9]) rows.add("memberRecognition", { ...scope, memberId: members[9]!, title: "Prepared the audit papers", note: "Matched six months of vouchers", effortDate: date(addDays(today, -3)), effortMinutes: 240, status: "pending", requestedById: people.accountant, createdAt: ctx.at(addDays(today, -2)) });
 }
 
-type CostInput = { title: string; amount: number; day: string; vendor: string; category: string; kind: "materials" | "construction" | "professional" | "services" | "survey"; accountId: string; status?: "paid" | "approved" | "pending" };
+type CostInput = { title: string; amount: number; day: string; vendor: string; category: string; kind: "materials" | "construction" | "professional" | "services" | "survey"; accountId: string; status?: "paid" | "approved" | "pending";
+  /** Who posted it, when not the accountant: a land investor posts for an owner or admin to approve. */
+  by?: { userId: string; label: string } };
 /** An expense with its voucher image, category, supplier and (when paid) cash-book entry. */
 export function recordExpense(ctx: DemoContext, e: CostInput) {
   const { rows, scope, people } = ctx, at = ctx.at(e.day, "13:30"), status = e.status ?? "paid", paid = status === "paid";
@@ -177,11 +179,11 @@ export function recordExpense(ctx: DemoContext, e: CostInput) {
   const number = `V-${String(rows.list("expense").length + 1).padStart(4, "0")}`;
   const docFileId = ctx.attach(`voucher-${number}.png`, "expense_document", people.accountant, drawSlip({
     issuer: "Project accounts office", title: "Expense voucher", subtitle: `No. ${number}`, amount: e.amount, stamp: paid ? "PAID · DEMO" : "FOR APPROVAL · DEMO",
-    rows: [["Date", e.day], ["Paid to", e.vendor], ["For", e.title], ["Category", e.category], ["Prepared by", "Accounts desk"], ["Approved by", status === "pending" ? "Pending" : "Project approver"]],
+    rows: [["Date", e.day], ["Paid to", e.vendor], ["For", e.title], ["Category", e.category], ["Prepared by", e.by?.label ?? "Accounts desk"], ["Approved by", status === "pending" ? "Pending" : "Project approver"]],
   }), at);
   const expense = rows.add("expense", {
     ...scope, title: e.title, amount: e.amount, category: e.kind, categoryDefId: category.id, vendor: e.vendor, vendorId: vendor.id, expenseDate: date(e.day), accountId: e.accountId, docFileId, status,
-    createdById: people.accountant, approvedById: status === "pending" ? null : people.approver, disbursedById: paid ? people.accountant : null, paidAccountId: paid ? e.accountId : null, paidAt: paid ? at : null, createdAt: at,
+    createdById: e.by?.userId ?? people.accountant, approvedById: status === "pending" ? null : people.approver, disbursedById: paid ? people.accountant : null, paidAccountId: paid ? e.accountId : null, paidAt: paid ? at : null, createdAt: at,
   });
   if (paid) ctx.move({ accountId: e.accountId, direction: "money_out", amount: e.amount, at, referenceType: "expense", referenceId: expense.id, description: e.title, by: people.accountant, occurredOn: date(e.day) });
   return expense;
