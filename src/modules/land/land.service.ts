@@ -1,7 +1,8 @@
 import { Prisma, type Role } from "@prisma/client";
 import { prisma } from "../../core/prisma/client.js";
 import { forbidden, notFound } from "../../core/http/api-error.js";
-import { DEFAULT_LAND_STAGES, landSettings, landSummary, memberPositions, LAND_EXPENSE_CATEGORIES, salePlanStatus, SalePlanLabel } from "./land.policy.js";
+import { DEFAULT_LAND_STAGES, landSettings, landSummary, memberPositions, LAND_EXPENSE_CATEGORIES, profitSummary, salePlanStatus, SalePlanLabel, splitByInvestment } from "./land.policy.js";
+import { normalizedMobile, tenantAccounts } from "../../core/identity/tenant-accounts.js";
 import { dhakaToday } from "../expenses/expense-input.js";
 
 type Scope = { tenantId: string; projectId: string };
@@ -154,12 +155,30 @@ export async function landOverview(scope: Scope, viewer: { roles: Role[]; member
   }));
   const own = new Set([viewer.memberId, ...(viewer.memberIds ?? [])].filter(Boolean) as string[]);
   const fullView = canSeeAllMembers(viewer.roles);
+  const [payouts, shareProject] = await Promise.all([
+    prisma.landProfitPayout.findMany({ where: scope, select: { memberId: true, amount: true } }),
+    settings.share_project_id ? prisma.project.findFirst({ where: { id: settings.share_project_id, tenantId: scope.tenantId, isActive: true }, select: { id: true, name: true } }) : null
+  ]);
+  const invested = sumBy(positions, (row) => row.contributed), distributed = sumBy(payouts, (row) => row.amount);
+  const profit = profitSummary({
+    invested, distributed, expectedSaleValue: summary.money.expected_sale_value, otherIncome: summary.money.other_income, totalCost: summary.money.total_cost,
+    saleCollected: summary.share_sale.collected, cashBalance: summary.money.cash_balance, committed: summary.money.expenses_pending + summary.land_price.remaining
+  });
+  // Each investor's part follows what they put in: their projected return, profit and what they have been paid so far.
+  const investors = positions.map((row) => {
+    const part = invested > 0 ? row.contributed / invested : 0;
+    const received = sumBy(payouts.filter((payout) => payout.memberId === row.member_id), (payout) => payout.amount);
+    return { ...row, received, projected_profit: Math.round(profit.projected_profit * part), projected_return: Math.round(profit.projected_return * part) };
+  });
+  const shareMembers = shareProject ? await prisma.member.aggregate({ where: { tenantId: scope.tenantId, projectId: shareProject.id, status: "active" }, _count: true, _sum: { shares: true } }) : null;
   return {
     project: { id: project.id, name: project.name, total_shares: project.totalShares },
     settings,
     summary,
+    profit,
+    share_project: shareProject ? { id: shareProject.id, name: shareProject.name, members: shareMembers?._count ?? 0, shares: shareMembers?._sum.shares ?? 0 } : null,
     stages: stageRows,
-    members: fullView ? positions : positions.filter((row) => own.has(row.member_id)),
+    members: fullView ? investors : investors.filter((row) => own.has(row.member_id)),
     members_visible: fullView ? "all" : "own",
     documents_total: sumBy(documents, (row) => row._count),
     unassigned_documents: docCount.get(null) ?? 0
@@ -218,7 +237,7 @@ export async function listSales(scope: Scope, onlyId?: string) {
       sale_date: saleDate, status: sale.status, note: sale.note,
       collected, receivable: active ? Math.max(0, sale.totalAmount - collected) : 0,
       due_now: active ? status.due_now : 0, overdue: active ? status.overdue : 0, next_due: active ? status.next_due : null,
-      plan: status.rows, documents: docCount.get(sale.id) ?? 0,
+      plan: status.rows, documents: docCount.get(sale.id) ?? 0, share_member_id: sale.fundMemberId,
       payments: payments.map((row) => ({ id: row.id, amount: row.amount, account_name: row.account.name, date: (row.occurredOn ?? row.createdAt).toISOString().slice(0, 10), note: row.description }))
     };
   });
@@ -255,3 +274,83 @@ export async function assertStage(db: Db, scope: Scope, stageId: string | null |
   const found = await db.landStage.findFirst({ where: { ...scope, id: stageId }, select: { id: true } });
   if (!found) throw notFound("Stage not found");
 }
+
+/* ───────────── Investors, profit distribution and the share project ───────────── */
+
+/** Each active investor and what they have put in: contributions paid plus advance still held. */
+export async function landInvestors(db: Db, scope: Scope) {
+  const [members, dues, advances] = await Promise.all([
+    db.member.findMany({ where: { ...scope, status: "active" }, select: { id: true, name: true, shares: true }, orderBy: { createdAt: "asc" } }),
+    db.due.findMany({ where: scope, select: { memberId: true, paidAmount: true } }),
+    db.deposit.findMany({ where: { ...scope, status: "confirmed", allocate: "advance" }, select: { memberId: true, amount: true, refundedAmount: true, allocations: { select: { amount: true } } } })
+  ]);
+  return members.map((member) => ({
+    ...member,
+    invested: sumBy(dues.filter((row) => row.memberId === member.id), (row) => row.paidAmount)
+      + sumBy(advances.filter((row) => row.memberId === member.id), (row) => Math.max(0, row.amount - row.refundedAmount - sumBy(row.allocations, (a) => a.amount)))
+  }));
+}
+
+/** How a payout total would be shared, before it is paid. */
+export async function previewDistribution(scope: Scope, total: number) {
+  return splitByInvestment(total, await landInvestors(prisma, scope)).map((row) => ({
+    member_id: row.id, name: row.name, invested: row.invested, share_percent: row.basis_points / 100, amount: row.amount
+  }));
+}
+
+/** Distribution rounds, newest first. Investors see only their own payouts. */
+export async function listDistributions(scope: Scope, viewer: { roles: Role[]; memberId: string | null; memberIds?: string[] }) {
+  const own = new Set([viewer.memberId, ...(viewer.memberIds ?? [])].filter(Boolean) as string[]);
+  const fullView = canSeeAllMembers(viewer.roles);
+  const rows = await prisma.landProfitDistribution.findMany({
+    where: scope, orderBy: [{ distributedOn: "desc" }, { createdAt: "desc" }],
+    include: { account: { select: { name: true } }, payouts: { include: { member: { select: { name: true } } }, orderBy: { amount: "desc" } } }
+  });
+  return rows.map((row) => ({
+    id: row.id, title: row.title, distributed_on: row.distributedOn.toISOString().slice(0, 10), total_amount: row.totalAmount,
+    account_name: row.account.name, note: row.note, investors: row.payouts.length,
+    payouts: row.payouts.filter((payout) => fullView || own.has(payout.memberId)).map((payout) => ({
+      member_id: payout.memberId, name: payout.member.name, invested: payout.investedAmount, share_percent: payout.shareBasisPoints / 100, amount: payout.amount
+    }))
+  }));
+}
+
+/**
+ * Adds a share buyer to the linked fund project, or gives an existing member there the extra shares.
+ * The fund project's share count grows when buyers hold more than it allows.
+ */
+export async function syncBuyerToShareProject(tx: Prisma.TransactionClient, input: {
+  tenantId: string; shareProjectId: string; sale: { id: string; buyerName: string; buyerMobile: string | null; buyerEmail: string | null; buyerAddress: string | null; shares: number };
+}) {
+  const mobile = normalizedMobile(input.sale.buyerMobile);
+  if (!mobile) return null;
+  const scope = { tenantId: input.tenantId, projectId: input.shareProjectId };
+  const user = await tenantAccounts(tx).upsert({
+    where: { tenantId_mobile: { tenantId: input.tenantId, mobile } },
+    update: {},
+    create: { tenantId: input.tenantId, name: input.sale.buyerName, mobile, email: input.sale.buyerEmail ?? undefined }
+  });
+  const existing = await tx.member.findFirst({ where: { ...scope, OR: [{ userId: user.id }, { mobile }] } });
+  const member = existing
+    ? await tx.member.update({ where: { id: existing.id }, data: { shares: existing.status === "active" ? { increment: input.sale.shares } : input.sale.shares, status: "active" } })
+    : await tx.member.create({ data: { ...scope, userId: user.id, name: input.sale.buyerName, mobile, email: input.sale.buyerEmail, address: input.sale.buyerAddress, shares: input.sale.shares } });
+  await tx.projectMembership.upsert({
+    where: { projectId_userId_role: { projectId: input.shareProjectId, userId: user.id, role: "member" } },
+    update: { memberId: member.id, isActive: true },
+    create: { ...scope, userId: user.id, memberId: member.id, role: "member" }
+  });
+  const held = (await tx.member.aggregate({ where: { ...scope, status: "active" }, _sum: { shares: true } }))._sum.shares ?? 0;
+  await tx.project.updateMany({ where: { id: input.shareProjectId, totalShares: { lt: held } }, data: { totalShares: held } });
+  await tx.landShareSale.update({ where: { id: input.sale.id }, data: { fundMemberId: member.id } });
+  return member;
+}
+
+/** A cancelled sale takes its shares back from the buyer's fund membership; with none left, the member is inactive. */
+export async function releaseBuyerShares(tx: Prisma.TransactionClient, sale: { fundMemberId: string | null; shares: number }) {
+  if (!sale.fundMemberId) return;
+  const member = await tx.member.findUnique({ where: { id: sale.fundMemberId } });
+  if (!member) return;
+  const left = Math.max(0, member.shares - sale.shares);
+  await tx.member.update({ where: { id: member.id }, data: left > 0 ? { shares: left } : { status: "inactive" } });
+}
+

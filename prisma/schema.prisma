@@ -254,6 +254,8 @@ model Project {
   landDocuments LandDocument[]
   landShareCategories LandShareCategory[]
   landSaleInstallments LandSaleInstallment[]
+  landProfitDistributions LandProfitDistribution[]
+  landProfitPayouts LandProfitPayout[]
   deletionStartedAt DateTime? @map("deletion_started_at")
   payrollPortalRecords PayrollPortalRecord[]
   constructionRequisitions ConstructionRequisition[]
@@ -603,6 +605,8 @@ model Member {
   callLogs    MemberCallLog[]
   commitments PaymentCommitment[]
   recognitions MemberRecognition[]
+  landProfitPayouts LandProfitPayout[]
+  landShareHoldings LandShareSale[]
   reminders   MemberReminder[]
 
   @@unique([tenantId, projectId, mid])
@@ -1134,6 +1138,7 @@ model Account {
   billingPayments BillingPayment[]
   constructionPayments ConstructionPayment[]
   txns             AccountTransaction[]
+  landProfitDistributions LandProfitDistribution[]
   deposits         Deposit[]
   targetedExpenses Expense[]            @relation("ExpenseTargetAccount")
   purchases        Purchase[]           @relation("PurchaseAccount")
@@ -4437,6 +4442,50 @@ model LandShareCategory {
   @@map("land_share_categories")
 }
 
+/// A profit distribution round: money paid out to investors in proportion to what each invested.
+model LandProfitDistribution {
+  id            String   @id @default(cuid())
+  tenantId      String   @map("tenant_id")
+  projectId     String   @map("project_id")
+  title         String
+  distributedOn DateTime @db.Date @map("distributed_on")
+  totalAmount   Int      @map("total_amount")
+  accountId     String   @map("account_id")
+  note          String?
+  requestKey    String?  @map("request_key")
+  createdById   String   @map("created_by_id")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  project Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  account Account            @relation(fields: [accountId], references: [id], onDelete: Restrict)
+  payouts LandProfitPayout[]
+
+  @@unique([projectId, requestKey])
+  @@index([tenantId, projectId, distributedOn])
+  @@map("land_profit_distributions")
+}
+
+/// One investor's part of a distribution round, with what they had invested at the time.
+model LandProfitPayout {
+  id               String  @id @default(cuid())
+  tenantId         String  @map("tenant_id")
+  projectId        String  @map("project_id")
+  distributionId   String  @map("distribution_id")
+  memberId         String  @map("member_id")
+  investedAmount   Int     @map("invested_amount")
+  shareBasisPoints Int     @map("share_basis_points")
+  amount           Int
+  transactionId    String? @unique @map("transaction_id")
+
+  project      Project                @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  distribution LandProfitDistribution @relation(fields: [distributionId], references: [id], onDelete: Cascade)
+  member       Member                 @relation(fields: [memberId], references: [id], onDelete: Restrict)
+
+  @@index([distributionId])
+  @@index([tenantId, projectId, memberId])
+  @@map("land_profit_payouts")
+}
+
 /// One due amount in a share buyer's payment plan: the down payment, then each installment.
 model LandSaleInstallment {
   id        String   @id @default(cuid())
@@ -4466,6 +4515,8 @@ model LandShareSale {
   buyerEmail    String?        @map("buyer_email")
   buyerAddress  String?        @map("buyer_address")
   categoryId    String?        @map("category_id")
+  /// The buyer's member record in the linked fund project, once there is one.
+  fundMemberId  String?        @map("fund_member_id")
   shares        Int
   pricePerShare Int            @map("price_per_share")
   totalAmount   Int            @map("total_amount")
@@ -4480,6 +4531,7 @@ model LandShareSale {
   links   LandLink[]
   category     LandShareCategory?    @relation(fields: [categoryId], references: [id], onDelete: Restrict)
   installments LandSaleInstallment[]
+  fundMember   Member?               @relation(fields: [fundMemberId], references: [id], onDelete: SetNull)
   documents    LandDocument[]
 
   @@index([tenantId, projectId, status])

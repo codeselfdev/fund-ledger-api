@@ -29,7 +29,7 @@ const WRITE_ORDER = [
   "account", "upload", "vendor", "expenseCategoryDef", "incomeCategory", "customer", "inventoryLocation", "inventoryItem", "member", "projectMembership",
   "transfer", "schedule", "due", "duePenaltyEntry", "deposit", "depositAllocation", "receipt", "expense", "accountTransaction",
   "memberCallLog", "paymentCommitment", "memberRecognition", "projectNotice", "projectEvent", "poll", "pollOption", "pollVote",
-  "landStage", "landShareCategory", "landShareSale", "landSaleInstallment", "landLink", "landDocument",
+  "landStage", "landShareCategory", "landShareSale", "landSaleInstallment", "landLink", "landDocument", "landProfitDistribution", "landProfitPayout",
   "constructionPhase", "constructionCostHead", "constructionBoq", "constructionCostAllocation", "constructionContractor", "constructionContract", "constructionRunningBill",
   "constructionSupplierBill", "constructionLaborEntry", "constructionPayment", "constructionMaterialEntry", "constructionWasteLimit", "constructionChangeOrder", "constructionSiteLog",
   "businessDocument", "businessPayment", "purchase", "purchaseItem", "stockMovement",
@@ -75,6 +75,8 @@ export class DemoContext {
   readonly files: DemoFile[] = [];
   private readonly movements: Movement[] = [];
   readonly scope: { tenantId: string; projectId: string };
+  /** Other demo projects this one feeds, such as the fund project a land project's share buyers join. */
+  links: { shareProjectId?: string } = {};
   constructor(tenantId: string, projectId: string, readonly people: People, readonly today: string, readonly now: Date) { this.scope = { tenantId, projectId }; }
 
   /** Dhaka wall-clock time on a day, never later than the moment the command runs. */

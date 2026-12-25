@@ -15,10 +15,18 @@ import { notifyProjectMembers } from "../../core/notifications/notification.serv
 import { financialTransaction } from "../accounting/transaction.js";
 import { createScheduleWithMemberAmounts } from "../schedules/schedule-creation.service.js";
 import {
-  callCreateSchema, categoryCreateSchema, categoryUpdateSchema, documentCreateSchema, documentQuerySchema, landSettings, landSettingsSchema, linkSchema, MAX_MONEY,
-  saleCreateSchema, salePaymentSchema, saleUpdateSchema, SalePlanLabel, splitContribution, stageCreateSchema, stageUpdateSchema
+  callCreateSchema, categoryCreateSchema, categoryUpdateSchema, distributionCreateSchema, distributionPreviewSchema, documentCreateSchema, documentQuerySchema,
+  LAND_PAYOUT_REFERENCE, landSettings, landSettingsSchema, linkSchema, MAX_MONEY, saleCreateSchema, salePaymentSchema, saleUpdateSchema, SalePlanLabel,
+  ShareProjectMode, shareProjectSchema, splitByInvestment, splitContribution, stageCreateSchema, stageUpdateSchema
 } from "./land.policy.js";
-import { assertEntry, assertStage, canRecordIncome, landOverview, listCalls, listCategories, listSales, missingDocuments, requireLandProject, seedLandExpenseCategoriesIfNone, seedLandStages } from "./land.service.js";
+import {
+  assertEntry, assertStage, canRecordIncome, landInvestors, landOverview, listCalls, listCategories, listDistributions, listSales, missingDocuments,
+  previewDistribution, releaseBuyerShares, requireLandProject, seedLandExpenseCategoriesIfNone, seedLandStages, syncBuyerToShareProject
+} from "./land.service.js";
+import { assertPersonCapacity, assertProjectCapacity } from "../../core/subscription/quota.service.js";
+import { isOrganizationOwner } from "../../core/security/organization-access.js";
+import { normalizedMobile } from "../../core/identity/tenant-accounts.js";
+import { seedMemberDocumentTitles } from "../../core/projects/member-document-titles.js";
 
 const router = Router();
 const day = (value: string) => new Date(`${value}T00:00:00Z`);
@@ -38,9 +46,11 @@ router.get("/overview", asyncHandler(async (req, res) => {
 router.put("/settings", requireRoles("admin"), validateBody(landSettingsSchema), asyncHandler(async (req, res) => {
   const auth = requireProjectContext(req), body = landSettingsSchema.parse(req.body);
   const before = await prisma.project.findFirstOrThrow({ where: { id: auth.projectId, tenantId: auth.tenantId }, select: { landSettings: true } });
-  await prisma.project.update({ where: { id: auth.projectId }, data: { landSettings: body as Prisma.InputJsonValue } });
-  await writeAudit({ tenantId: auth.tenantId, projectId: auth.projectId, actorUserId: auth.userId, action: "land.settings_updated", entityType: "project", entityId: auth.projectId, before: before.landSettings, after: body });
-  return ok(res, body);
+  // The share project link is set only by its own action, never by saving land details.
+  const saved = { ...body, share_project_id: landSettings(before.landSettings).share_project_id };
+  await prisma.project.update({ where: { id: auth.projectId }, data: { landSettings: saved as Prisma.InputJsonValue } });
+  await writeAudit({ tenantId: auth.tenantId, projectId: auth.projectId, actorUserId: auth.userId, action: "land.settings_updated", entityType: "project", entityId: auth.projectId, before: before.landSettings, after: saved });
+  return ok(res, saved);
 }));
 
 router.get("/stages", asyncHandler(async (req, res) => {
@@ -200,6 +210,10 @@ router.post("/sales", requireRoles("accountant", "approver", "admin"), validateB
   const project = await requireLandProject(scope);
   const settings = landSettings(project.landSettings);
   const total = body.shares * body.price_per_share;
+  const shareProjectId = await activeShareProjectId(scope.tenantId, settings.share_project_id);
+  const buyerMobile = body.buyer_mobile ? normalizedMobile(body.buyer_mobile) : null;
+  if (shareProjectId && !buyerMobile) throw badRequest("Add the buyer’s mobile number. Buyers join the share project with it.");
+  if (shareProjectId && buyerMobile) await assertPersonCapacity(scope.tenantId, { mobile: buyerMobile });
   const plan = body.plan ?? [{ label: SalePlanLabel.FullPrice, due_date: body.sale_date, amount: total }];
   const sale = await prisma.$transaction(async (tx) => {
     // One sale at a time per project, so two people cannot sell the last shares twice.
@@ -222,6 +236,7 @@ router.post("/sales", requireRoles("accountant", "approver", "admin"), validateB
       shares: body.shares, pricePerShare: body.price_per_share, totalAmount: total, saleDate: day(body.sale_date), note: body.note, createdById: auth.userId
     } });
     await tx.landSaleInstallment.createMany({ data: plan.map((item, index) => ({ ...scope, saleId: row.id, label: item.label, amount: item.amount, dueDate: day(item.due_date), sortOrder: (index + 1) * 10 })) });
+    if (shareProjectId) await syncBuyerToShareProject(tx, { tenantId: scope.tenantId, shareProjectId, sale: row });
     return row;
   });
   await writeAudit({ ...scope, actorUserId: auth.userId, action: "land.sale_created", entityType: "land_share_sale", entityId: sale.id, after: { ...sale, plan } });
@@ -241,6 +256,10 @@ router.patch("/sales/:id", requireRoles("accountant", "approver", "admin"), vali
       buyerEmail: body.buyer_email === undefined ? undefined : body.buyer_email || null, buyerAddress: body.buyer_address === undefined ? undefined : body.buyer_address || null,
       note: body.note === undefined ? undefined : body.note || null
     } });
+    // The buyer's record in the share project follows the name, email and address (their mobile is their login, so it stays).
+    if (sale.fundMemberId) await prisma.member.updateMany({ where: { id: sale.fundMemberId, tenantId: scope.tenantId }, data: {
+      name: body.buyer_name, email: body.buyer_email === undefined ? undefined : body.buyer_email || null, address: body.buyer_address === undefined ? undefined : body.buyer_address || null
+    } });
     await writeAudit({ ...scope, actorUserId: auth.userId, action: "land.sale_buyer_updated", entityType: "land_share_sale", entityId: sale.id, before: sale, after: updated });
     const [view] = await listSales(scope, sale.id);
     return ok(res, view);
@@ -249,7 +268,11 @@ router.patch("/sales/:id", requireRoles("accountant", "approver", "admin"), vali
   if (sale.status === "cancelled") return ok(res, sale);
   const paid = await prisma.landLink.count({ where: { ...scope, saleId: sale.id } });
   if (paid > 0) throw conflict("This sale has payments. Reverse its income entries before cancelling it.");
-  const updated = await prisma.landShareSale.update({ where: { id: sale.id }, data: { status: "cancelled" } });
+  const updated = await prisma.$transaction(async (tx) => {
+    const row = await tx.landShareSale.update({ where: { id: sale.id }, data: { status: "cancelled" } });
+    await releaseBuyerShares(tx, sale);
+    return row;
+  });
   await writeAudit({ ...scope, actorUserId: auth.userId, action: "land.sale_cancelled", entityType: "land_share_sale", entityId: sale.id, before: sale, after: updated });
   return ok(res, updated);
 }));
@@ -283,6 +306,105 @@ router.post("/sales/:id/payments", requireRoles("accountant", "approver", "admin
     return income;
   });
   return created(res, { id: result.id, amount: result.amount, account_id: result.accountId, balance_after: result.balanceAfter });
+}));
+
+/** The linked fund project, when it still exists in this organization. */
+async function activeShareProjectId(tenantId: string, id: string | undefined) {
+  if (!id) return null;
+  return (await prisma.project.findFirst({ where: { id, tenantId, isActive: true, projectType: "fund_shares" }, select: { id: true } }))?.id ?? null;
+}
+
+router.get("/profit", asyncHandler(async (req, res) => {
+  const auth = requireProjectContext(req), scope = scopeOf(auth);
+  const overview = await landOverview(scope, auth);
+  return ok(res, { profit: overview.profit, investors: overview.members, members_visible: overview.members_visible, distributions: await listDistributions(scope, auth) });
+}));
+
+router.post("/distributions/preview", requireRoles("admin"), validateBody(distributionPreviewSchema), asyncHandler(async (req, res) => {
+  const auth = requireProjectContext(req), body = distributionPreviewSchema.parse(req.body);
+  return ok(res, await previewDistribution(scopeOf(auth), body.total_amount));
+}));
+
+/** Pays every investor their part of the total, by what each invested: one money-out entry per investor. */
+router.post("/distributions", requireRoles("admin"), validateBody(distributionCreateSchema), asyncHandler(async (req, res) => {
+  const auth = requireProjectContext(req), body = distributionCreateSchema.parse(req.body), scope = scopeOf(auth);
+  const result = await financialTransaction(async (tx) => {
+    const old = await tx.landProfitDistribution.findFirst({ where: { ...scope, requestKey: body.request_key } });
+    if (old) {
+      if (old.totalAmount !== body.total_amount || old.accountId !== body.account_id) throw conflict("Request key already used for a different distribution");
+      return old;
+    }
+    const rows = splitByInvestment(body.total_amount, await landInvestors(tx, scope));
+    if (!rows.length) throw badRequest("No investor has put money in yet, so there is nobody to pay.");
+    const account = await tx.account.findFirst({ where: { ...scope, id: body.account_id } });
+    if (!account) throw notFound("Account not found");
+    if (account.balance < body.total_amount) throw badRequest(`${account.name} holds ${account.balance} taka, less than this distribution.`);
+    const distribution = await tx.landProfitDistribution.create({ data: { ...scope, title: body.title, distributedOn: day(body.distributed_on), totalAmount: body.total_amount, accountId: account.id, note: body.note, requestKey: body.request_key, createdById: auth.userId } });
+    let balance = account.balance;
+    for (const row of rows) {
+      let transactionId: string | null = null;
+      if (row.amount > 0) {
+        balance -= row.amount;
+        const entry = await tx.accountTransaction.create({ data: {
+          ...scope, accountId: account.id, direction: "money_out", amount: row.amount, referenceType: LAND_PAYOUT_REFERENCE, referenceId: distribution.id,
+          description: `${body.title} · ${row.name}`.slice(0, 250), occurredOn: day(body.distributed_on), balanceAfter: balance, createdById: auth.userId
+        } });
+        transactionId = entry.id;
+      }
+      await tx.landProfitPayout.create({ data: { ...scope, distributionId: distribution.id, memberId: row.id, investedAmount: row.invested, shareBasisPoints: row.basis_points, amount: row.amount, transactionId } });
+    }
+    await tx.account.update({ where: { id: account.id }, data: { balance: { decrement: body.total_amount } } });
+    await tx.activity.create({ data: { ...scope, actorUserId: auth.userId, action: "land.profit_distributed", entityType: "land_profit_distribution", entityId: distribution.id, after: { total_amount: body.total_amount, account_id: account.id, investors: rows.length, balance_after: balance } } });
+    return distribution;
+  }, 20_000);
+  const [view] = (await listDistributions(scope, auth)).filter((row) => row.id === result.id);
+  return created(res, view);
+}));
+
+/**
+ * When shares are ready to sell, buyers join a fund project of their own: a new one, or an existing fund project.
+ * Buyers already sold to are added straight away; later buyers join as each sale is recorded.
+ */
+router.post("/share-project", requireRoles("admin"), validateBody(shareProjectSchema), asyncHandler(async (req, res) => {
+  const auth = requireProjectContext(req), body = shareProjectSchema.parse(req.body), scope = scopeOf(auth);
+  const land = await requireLandProject(scope), settings = landSettings(land.landSettings);
+  if (await activeShareProjectId(scope.tenantId, settings.share_project_id)) throw conflict("This land project already has a share project.");
+  let target: { id: string; name: string };
+  if (body.mode === ShareProjectMode.Create) {
+    if (!await isOrganizationOwner(auth.tenantId, auth.userId)) throw forbidden("Only the organization owner can create a project.");
+    await assertProjectCapacity(auth.tenantId);
+    const staff = await prisma.projectMembership.findMany({ where: { ...scope, isActive: true, customRoleId: null, role: { in: ["owner", "admin", "accountant", "approver", "cashier", "auditor"] } }, select: { userId: true, role: true } });
+    target = await prisma.$transaction(async (tx) => {
+      await seedMemberDocumentTitles(tx, auth.tenantId, "fund_shares");
+      const created = await tx.project.create({ data: { tenantId: auth.tenantId, name: body.name, projectType: "fund_shares", totalShares: 1, address: body.address ?? land.address } });
+      // The land project's team runs the share project too.
+      for (const member of [...staff, { userId: auth.userId, role: "admin" as const }]) {
+        await tx.projectMembership.upsert({
+          where: { projectId_userId_role: { projectId: created.id, userId: member.userId, role: member.role } },
+          update: { isActive: true }, create: { tenantId: auth.tenantId, projectId: created.id, userId: member.userId, role: member.role }
+        });
+      }
+      await tx.account.create({ data: { tenantId: auth.tenantId, projectId: created.id, name: "Cash", type: "cash", isDefault: true } });
+      return { id: created.id, name: created.name };
+    });
+    await writeAudit({ tenantId: auth.tenantId, projectId: target.id, actorUserId: auth.userId, action: "project.created", entityType: "project", entityId: target.id, after: { ...target, from_land_project: scope.projectId } });
+  } else {
+    const found = await prisma.project.findFirst({ where: { id: body.project_id, tenantId: auth.tenantId, isActive: true } });
+    if (!found || found.projectType !== "fund_shares") throw notFound("Choose an active Fund / Shares project in this organization.");
+    const manages = await prisma.projectMembership.findFirst({ where: { tenantId: auth.tenantId, projectId: found.id, userId: auth.userId, isActive: true, role: { in: ["owner", "admin"] } } });
+    if (!manages && !await isOrganizationOwner(auth.tenantId, auth.userId)) throw forbidden("You need to be an admin of that project to link it.");
+    target = { id: found.id, name: found.name };
+  }
+  const sales = await prisma.landShareSale.findMany({ where: { ...scope, status: "active", fundMemberId: null }, orderBy: { createdAt: "asc" } });
+  let added = 0, skipped = 0;
+  await prisma.$transaction(async (tx) => {
+    await tx.project.update({ where: { id: scope.projectId }, data: { landSettings: { ...settings, share_project_id: target.id } as Prisma.InputJsonValue } });
+    for (const sale of sales) {
+      if (await syncBuyerToShareProject(tx, { tenantId: scope.tenantId, shareProjectId: target.id, sale })) added++; else skipped++;
+    }
+  }, { timeout: 60_000 });
+  await writeAudit({ ...scope, actorUserId: auth.userId, action: "land.share_project_linked", entityType: "project", entityId: scope.projectId, after: { share_project_id: target.id, buyers_added: added, buyers_without_mobile: skipped } });
+  return ok(res, { project_id: target.id, name: target.name, buyers_added: added, buyers_without_mobile: skipped });
 }));
 
 router.get("/documents", validateQuery(documentQuerySchema), asyncHandler(async (req, res) => {

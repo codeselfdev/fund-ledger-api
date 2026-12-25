@@ -50,7 +50,9 @@ export const landSettingsSchema = z.object({
     .refine((uses) => new Set(uses).size === uses.length, "Choose each planned use once"),
   sale_total_shares: z.number().int().positive().max(10_000_000).optional(),
   sale_price_per_share: positiveMoney.optional(),
-  sale_launch_date: dateSchema.optional()
+  sale_launch_date: dateSchema.optional(),
+  /** The fund project share buyers join. Set only by the share-project action; saving land details keeps it. */
+  share_project_id: z.string().min(1).max(64).optional()
 }).strict();
 export type LandSettings = z.infer<typeof landSettingsSchema>;
 
@@ -356,3 +358,72 @@ export const LAND_EXPENSE_CATEGORIES = [
   "Architectural design", "Structural design", "RAJUK approval fee", "Lawyer fee", "Registration and mutation",
   "Utility connection", "Site security", "Share launch and marketing", "Office and admin",
 ] as const;
+
+/* ───────────── Profit distribution and the share project ───────────── */
+
+export const distributionPreviewSchema = z.object({ total_amount: positiveMoney }).strict();
+
+export const distributionCreateSchema = z.object({
+  title: text(120).min(2),
+  total_amount: positiveMoney,
+  account_id: z.string().min(1),
+  distributed_on: dateSchema,
+  note: text(500).optional(),
+  request_key: z.string().uuid()
+}).strict();
+
+export enum ShareProjectMode { Create = "create", Link = "link" }
+export const shareProjectSchema = z.discriminatedUnion("mode", [
+  z.object({ mode: z.literal(ShareProjectMode.Create), name: text(120).min(2), address: text(300).optional() }).strict(),
+  z.object({ mode: z.literal(ShareProjectMode.Link), project_id: z.string().min(1) }).strict()
+]);
+
+/** Money out of an account for one investor's part of a distribution round. */
+export const LAND_PAYOUT_REFERENCE = "land_payout";
+
+/**
+ * Splits a payout total by what each investor put in. Whole taka: each gets the floor of their exact
+ * part and the leftover taka go to the largest remainders (then list order), so the parts add up.
+ * Investors who put in nothing get nothing.
+ */
+export function splitByInvestment<T extends { id: string; invested: number }>(total: number, investors: ReadonlyArray<T>) {
+  const eligible = investors.filter((row) => row.invested > 0);
+  const sum = eligible.reduce((n, row) => n + row.invested, 0);
+  if (total <= 0 || sum <= 0) return [];
+  const bigTotal = BigInt(total), bigSum = BigInt(sum);
+  const rows = eligible.map((row, index) => {
+    const exact = bigTotal * BigInt(row.invested);
+    return { row, index, amount: Number(exact / bigSum), remainder: exact % bigSum, basis_points: Math.round((row.invested / sum) * 10_000) };
+  });
+  let leftover = total - rows.reduce((n, item) => n + item.amount, 0);
+  for (const item of [...rows].sort((a, b) => (a.remainder === b.remainder ? a.index - b.index : a.remainder > b.remainder ? -1 : 1))) {
+    if (leftover <= 0) break;
+    item.amount += 1; leftover -= 1;
+  }
+  return rows.map(({ row, amount, basis_points }) => ({ ...row, amount, basis_points }));
+}
+
+/**
+ * Where investors stand. Distributions first give back what was invested, then pay profit.
+ * Projected profit is the expected sale value and other income less every cost, paid or still to pay.
+ */
+export function profitSummary(t: {
+  invested: number; distributed: number; expectedSaleValue: number; otherIncome: number; totalCost: number;
+  saleCollected: number; cashBalance: number; committed: number;
+}) {
+  const projectedProfit = t.expectedSaleValue + t.otherIncome - t.totalCost;
+  return {
+    invested: t.invested,
+    distributed: t.distributed,
+    capital_returned: Math.min(t.distributed, t.invested),
+    profit_paid: Math.max(0, t.distributed - t.invested),
+    projected_profit: projectedProfit,
+    projected_roi_percent: percent(projectedProfit, t.invested),
+    projected_return: t.invested + projectedProfit,
+    still_to_return: Math.max(0, t.invested + projectedProfit - t.distributed),
+    sale_collected: t.saleCollected,
+    // Keep enough for costs already committed: unpaid expenses and the rest of the land price.
+    available_to_distribute: Math.max(0, t.cashBalance - t.committed),
+  };
+}
+

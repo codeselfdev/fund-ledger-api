@@ -20,11 +20,11 @@ import { saveSubscription } from "../core/subscription/subscription.repository.j
 import { enabled as instituteEnabled } from "../modules/institute/institute.policy.js";
 import { accounting, billing, institute, payroll, type DocumentCounter } from "./presentation-demo/business-projects.js";
 import { DemoContext, addMonths, date, dhakaToday, json, newId, type People } from "./presentation-demo/core.js";
-import { construction, fundShares, landDevelopment } from "./presentation-demo/funded-projects.js";
+import { construction, fundShares, landDevelopment, LAND_SHARE_PROJECT } from "./presentation-demo/funded-projects.js";
 import { DEMO_MEMBER_NAME, demoMobile } from "./presentation-demo/roster.js";
 
 export const DEMO_TENANT = { name: "Fund Nesta Presentation", slug: "fund-nesta-presentation", documentPrefix: "FNP" };
-enum DemoAction { TenantCreated = "presentation_demo.created", ProjectSeeded = "presentation_demo.seeded" }
+enum DemoAction { TenantCreated = "presentation_demo.created", ProjectSeeded = "presentation_demo.seeded", ShareProjectCreated = "presentation_demo.share_project" }
 type Teacher = { id: string; name: string };
 type Team = { people: People; teachers: Teacher[] };
 type ProjectData = Omit<Prisma.ProjectUncheckedUpdateInput, "id" | "tenantId">;
@@ -65,7 +65,9 @@ async function findDemoTenant() {
   if (!marker || tenant.deletionStartedAt) throw new Error(`An organization with the slug "${DEMO_TENANT.slug}" exists but is not a usable demo organization. Nothing was changed.`);
   const team = marker.after as unknown as Team & { ownerEmail: string; memberEmail: string };
   const seeded = new Set((await prisma.activity.findMany({ where: { tenantId: tenant.id, action: DemoAction.ProjectSeeded }, select: { projectId: true } })).map(row => row.projectId));
-  return { id: tenant.id, team, projects: tenant.projects.map(p => ({ id: p.id, type: p.projectType, seeded: seeded.has(p.id) })) };
+  // The land project's share project is a second fund project; it is never the Fund / Shares demo itself.
+  const shareProjects = new Set((await prisma.activity.findMany({ where: { tenantId: tenant.id, action: DemoAction.ShareProjectCreated }, select: { projectId: true } })).map(row => row.projectId));
+  return { id: tenant.id, team, projects: tenant.projects.filter(p => !shareProjects.has(p.id)).map(p => ({ id: p.id, type: p.projectType, seeded: seeded.has(p.id) })) };
 }
 
 async function createTenant(options: Options, now: Date) {
@@ -104,15 +106,34 @@ async function ensureProject(tenantId: string, spec: Spec, team: Team) {
   }, { timeout: 30_000 });
 }
 
-export function buildProject(spec: Spec, tenantId: string, projectId: string, team: Team, now: Date) {
+/**
+ * The fund project the land project's share buyers join (created once; a rerun finds it again).
+ * It starts with the team and a cash account; its members come from the land project's sales.
+ */
+async function ensureLandShareProject(tenantId: string, team: Team) {
+  const marker = await prisma.activity.findFirst({ where: { tenantId, action: DemoAction.ShareProjectCreated }, orderBy: { createdAt: "desc" }, select: { projectId: true } });
+  const existing = marker?.projectId ? await prisma.project.findFirst({ where: { id: marker.projectId, tenantId, isActive: true }, select: { id: true } }) : null;
+  if (existing) return existing.id;
+  return prisma.$transaction(async tx => {
+    const project = await tx.project.create({ data: { tenantId, name: LAND_SHARE_PROJECT.name, projectType: "fund_shares", totalShares: LAND_SHARE_PROJECT.totalShares, address: LAND_SHARE_PROJECT.address } });
+    for (const [role, userId] of [["owner", team.people.owner], ["accountant", team.people.accountant], ["approver", team.people.approver]] as const) await tx.projectMembership.create({ data: { tenantId, projectId: project.id, role, userId } });
+    await tx.account.create({ data: { tenantId, projectId: project.id, name: "Cash", type: "cash", isDefault: true } });
+    await tx.activity.create({ data: { tenantId, projectId: project.id, actorUserId: team.people.owner, action: DemoAction.ShareProjectCreated, entityType: "project", entityId: project.id, after: { from_land_project: "Meghna Green Land" } } });
+    return project.id;
+  }, { timeout: 30_000 });
+}
+
+export function buildProject(spec: Spec, tenantId: string, projectId: string, team: Team, now: Date, links: DemoContext["links"] = {}) {
   const ctx = new DemoContext(tenantId, projectId, team.people, dhakaToday(now), now), counter: DocumentCounter = { prefix: DEMO_TENANT.documentPrefix, next: new Map() };
+  ctx.links = links;
   const project = spec.build(ctx, team, counter);
   ctx.settleAccounts();
   return { ctx, project, counter };
 }
 
 async function seedProject(spec: Spec, tenantId: string, projectId: string, team: Team, now: Date) {
-  const { ctx, project, counter } = buildProject(spec, tenantId, projectId, team, now), scope = { tenantId, projectId };
+  const links = spec.type === "land_development" ? { shareProjectId: await ensureLandShareProject(tenantId, team) } : {};
+  const { ctx, project, counter } = buildProject(spec, tenantId, projectId, team, now, links), scope = { tenantId, projectId };
   // Files first: a record must never point at an image that failed to upload.
   const queue = [...ctx.files];
   await Promise.all(Array.from({ length: 6 }, async () => { for (let file = queue.pop(); file; file = queue.pop()) await storeObject(file); }));
@@ -148,7 +169,7 @@ export async function run(options: Options, log: (line: string) => void = consol
     if (existing?.seeded) { log(`  ${spec.name} [${spec.type}] already filled, left as it is`); continue; }
     if (!spec.available()) { log(`  ${spec.name} [${spec.type}] skipped: this type is switched off on this server`); continue; }
     if (options.apply && tenant) log(`  ${spec.name} [${spec.type}] created: ${await seedProject(spec, tenant.id, await ensureProject(tenant.id, spec, team), team, now)}`);
-    else log(`  ${spec.name} [${spec.type}] would get: ${summary(buildProject(spec, "preview", "preview-project", team, now).ctx)}`);
+    else log(`  ${spec.name} [${spec.type}] would get: ${summary(buildProject(spec, "preview", "preview-project", team, now, spec.type === "land_development" ? { shareProjectId: "preview-share-project" } : {}).ctx)}`);
   }
   log(options.apply ? `Done. Sign in with an email code: admin ${options.ownerEmail}, member ${options.memberEmail}` : "Preview only, nothing was written. Add --apply to create it.");
 }

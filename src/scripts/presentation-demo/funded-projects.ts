@@ -1,7 +1,7 @@
 /** The three member-funded projects: a community building fund, a construction site and a land purchase. */
-import { addDays, addMonths, date, json, keys, weekday, type DemoContext } from "./core.js";
+import { addDays, addMonths, date, json, keys, newId, weekday, type DemoContext } from "./core.js";
 import { buildMemberLedger, community, recordExpense, recordIncome, recordTransfer } from "./member-ledger.js";
-import { buildSalePlan, DEFAULT_LAND_STAGES, LAND_EXPENSE_CATEGORIES } from "../../modules/land/land.policy.js";
+import { buildSalePlan, DEFAULT_LAND_STAGES, LAND_EXPENSE_CATEGORIES, LAND_PAYOUT_REFERENCE, splitByInvestment } from "../../modules/land/land.policy.js";
 import { demoMobile } from "./roster.js";
 import { drawSlip } from "./slips.js";
 
@@ -133,6 +133,16 @@ export function construction(ctx: DemoContext) {
   return { totalShares: 42, stockManagementEnabled: true, constructionSettings: { building: "Sunrise Heights", site: "Bashundhara R/A, Dhaka (demo)", start_date: begin, end_date: addMonths(begin, 21), financial_target: 58_000_000, total_shares: 42, note: "Fictional project for demonstration." } };
 }
 
+/** Share categories put up for sale once the land is developed. Prices are for a share of the developed land. */
+export const LAND_DEMO_CATEGORIES = [
+  ["Market floor shop", "Ground floor shop, about 220 sq ft", 12, 450_000], ["Large flat", "Land share for a 1,650 sq ft flat, south facing", 8, 1_000_000],
+  ["Extra large flat", "Land share for a 2,100 sq ft flat with a family lounge", 4, 1_300_000], ["Penthouse", "Top floor with a private roof terrace", 1, 2_000_000],
+] as const;
+/** Money paid back to investors in the demo's first distribution round. */
+export const LAND_DEMO_DISTRIBUTION = 1_000_000;
+/** The fund project share buyers join; it then runs the building from its own portal. */
+export const LAND_SHARE_PROJECT = { name: "Meghna Green Shareholders", address: "Sonargaon, Narayanganj (demo)", totalShares: LAND_DEMO_CATEGORIES.reduce((n, row) => n + row[2], 0) };
+
 /** Roster positions of the land project's investors. A small group buys land together, so the demo keeps ten. */
 export const LAND_DEMO_INVESTORS = [0, 2, 5, 15, 16, 26, 28, 31, 34, 35] as const;
 
@@ -148,7 +158,7 @@ const landCategory = (title: string): LandCategory => LAND_COST_CATEGORY.find(([
 export function landDevelopment(ctx: DemoContext) {
   const { rows, scope, people, today } = ctx;
   const bank = ctx.account("Meghna Green Land Account", "bank", true).id, cash = ctx.account("Cash in hand", "cash").id;
-  const { dueDates, schedules } = buildMemberLedger(ctx, {
+  const { dueDates, schedules, members: investors, dues } = buildMemberLedger(ctx, {
     // Ten investors carry the whole land price, so each share is called for more than in the 36-member projects.
     unit: 200_000, bankId: bank, cashId: cash, walletLimit: 50_000, payee: "Meghna Green Land Account",
     // Ten investors that still cover every payment state: on time, late, advance, awaiting approval, bounced and overdue.
@@ -168,6 +178,7 @@ export function landDevelopment(ctx: DemoContext) {
     ["Booking money to land seller", 1_500_000, 0, 10, 0, "Abdul Gafur (land seller, demo)", true], ["Boundary wall, first part", 290_000, 0, 16, 1, "Rahman Builders (demo)", false], ["Digital survey", 85_000, 1, 6, 2, "Terra Soil Lab", false], ["Soil test", 120_000, 1, 9, 2, "Terra Soil Lab", false],
     ["Land price, 2nd payment", 1_300_000, 1, 14, 9, "Abdul Gafur (land seller, demo)", true], ["Concept plan: market and residence", 250_000, 2, 9, 3, "Nokshaghor Architects", false], ["Land price, 3rd payment", 1_450_000, 2, 15, 9, "Abdul Gafur (land seller, demo)", true],
     ["Architectural drawings", 340_000, 3, 8, 4, "Nokshaghor Architects", false], ["Land price, 4th payment", 1_350_000, 3, 14, 9, "Abdul Gafur (land seller, demo)", true], ["Lawyer fee and deed search", 180_000, 4, 6, 7, "Ain Sheba Chambers (demo)", false], ["Structural design, first part", 160_000, 4, 11, 5, "Nokshaghor Architects", false], ["Land price, 5th payment", 1_100_000, 4, 15, 9, "Abdul Gafur (land seller, demo)", true],
+    ["Land price, final payment", 3_300_000, 5, -10, 9, "Abdul Gafur (land seller, demo)", true],
   ];
   for (const [title, amount, i, days, stage, vendor, price] of costs) {
     const e = recordExpense(ctx, { title, amount, day: after(i, days), vendor, category: landCategory(title), kind: price ? "services" : "professional", accountId: bank });
@@ -182,14 +193,12 @@ export function landDevelopment(ctx: DemoContext) {
   const pending = recordExpense(ctx, { title: "Plan approval application fee", amount: 145_000, day: addDays(today, -1), vendor: "Approval authority (demo)", category: landCategory("Plan approval"), kind: "services", accountId: bank, status: "pending" });
   rows.add("landLink", { ...scope, entryType: "expense", entryId: pending.id, stageId: stages[6]!.id, purpose: "general", createdById: people.accountant });
   // Shares are sold by category, each with its own count and asking price; buyers pay a down payment, then installments.
-  const shareCategories = ([
-    ["Market floor shop", "Ground floor shop, about 220 sq ft", 24, 450_000], ["Large flat", "1,650 sq ft, 3 bedrooms, south facing", 20, 6_500_000],
-    ["Extra large flat", "2,100 sq ft, 4 bedrooms and a family lounge", 12, 8_200_000], ["Penthouse", "Top floor with a private roof terrace", 2, 14_500_000],
-  ] as const).map(([name, description, sharesForSale, askingPrice], n) => rows.add("landShareCategory", { ...scope, name, description, sharesForSale, askingPrice, sortOrder: (n + 1) * 10, createdById: people.owner, createdAt: ctx.at(addDays(today, -30)) }));
+  const shareProjectId = ctx.links.shareProjectId;
+  const shareCategories = LAND_DEMO_CATEGORIES.map(([name, description, sharesForSale, askingPrice], n) => rows.add("landShareCategory", { ...scope, name, description, sharesForSale, askingPrice, sortOrder: (n + 1) * 10, createdById: people.owner, createdAt: ctx.at(addDays(today, -30)) }));
   const buyers: Array<[string, number, number, number, number, number, number[]]> = [ // buyer, category, shares, days ago, down payment %, installments (every 2 months), payments
     ["Shamsul Alam Traders", 0, 3, 26, 30, 3, [600_000, 400_000]], ["Nadia Rahman", 0, 1, 22, 30, 3, [450_000]], ["Green Valley Mart", 0, 2, 18, 30, 3, [300_000]],
     ["Omar Faruk", 0, 1, 14, 30, 3, [200_000, 100_000]], ["Rupali Fashion House", 0, 2, 10, 30, 3, []],
-    ["Farhana Kabir", 1, 1, 40, 30, 6, [1_950_000]], ["Mahbub Hasan", 2, 1, 20, 30, 6, [2_000_000]], ["Sultana Pervin", 3, 1, 3, 30, 4, [4_350_000]],
+    ["Farhana Kabir", 1, 1, 40, 30, 6, [300_000]], ["Mahbub Hasan", 2, 1, 20, 30, 6, [350_000]], ["Sultana Pervin", 3, 1, 3, 30, 4, [600_000]],
   ];
   buyers.forEach(([buyerName, c, shares, ago, downPercent, count, payments], n) => {
     const category = shareCategories[c]!, sold = addDays(today, -ago), total = shares * category.askingPrice!;
@@ -200,6 +209,8 @@ export function landDevelopment(ctx: DemoContext) {
       const id = recordIncome(ctx, { source: "Share sale", description: `Share sale · ${buyerName}`, amount, day: addDays(sold, Math.min(ago, 1 + p * 6)), accountId: bank });
       rows.add("landLink", { ...scope, entryType: "income", entryId: id, stageId: stages[8]!.id, purpose: "share_sale", saleId: sale.id, createdById: people.accountant });
     });
+    // Buyers join the fund project that runs the developed land; their shares follow them there.
+    if (shareProjectId) sale.fundMemberId = rows.add("member", { tenantId: scope.tenantId, projectId: shareProjectId, name: buyerName, mobile: demoMobile(501 + n), address: "Dhaka (demo)", shares, status: "active", createdAt: ctx.at(sold) }).id;
     const agreement = ctx.attach(`share-agreement-${n + 1}.png`, "land_document", people.accountant, drawSlip({ issuer: "Meghna Green Land", title: "Share sale agreement", subtitle: "Placeholder document", amount: total, stamp: "SAMPLE · DEMO", rows: [["Buyer", buyerName], ["Category", category.name!], ["Shares", String(shares)], ["Date", sold], ["Status", "Signed"]] }), ctx.at(sold));
     rows.add("landDocument", { ...scope, fileId: agreement, title: `Share sale agreement · ${buyerName}`, category: "sale_agreement", saleId: sale.id, stageId: stages[8]!.id, documentDate: date(sold), note: "Placeholder for demonstration", uploadedById: people.accountant, createdAt: ctx.at(sold) });
   });
@@ -208,10 +219,20 @@ export function landDevelopment(ctx: DemoContext) {
     const fileId = ctx.attach(`${category}.png`, "land_document", people.accountant, drawSlip({ issuer: "Meghna Green Land", title, subtitle: "Placeholder document", amount: 0, stamp: "SAMPLE · DEMO", rows: [["Project", "Meghna Green Land"], ["Document", title], ["Date", day], ["Mouza", "Char Isapur (fictional)"], ["Dag", "000/00"], ["Status", "On file"]] }), ctx.at(day));
     rows.add("landDocument", { ...scope, fileId, title, category, stageId: stages[stage]!.id, documentDate: date(day), note: "Placeholder for demonstration", uploadedById: people.accountant, createdAt: ctx.at(day) });
   }
+  // First return to investors from share sale money, shared by what each put in.
+  const advanceLeft = (memberId: string) => rows.list("deposit").filter(d => d.memberId === memberId && d.allocate === "advance" && d.status === "confirmed")
+    .reduce((n, d) => n + d.amount - rows.list("depositAllocation").filter(a => a.depositId === d.id).reduce((m, a) => m + (a.amount ?? 0), 0), 0);
+  const invested = investors.flatMap((member, m) => member ? [{ id: member.id, name: member.name, invested: dues[m]!.reduce((n, due) => n + (due.paidAmount ?? 0), 0) + advanceLeft(member.id) }] : []);
+  const paidOn = addDays(today, -5), round = rows.add("landProfitDistribution", { ...scope, title: "First return from share sales", distributedOn: date(paidOn), totalAmount: LAND_DEMO_DISTRIBUTION, accountId: bank, note: "Paid by bank transfer to each investor", createdById: people.owner, createdAt: ctx.at(paidOn, "15:00") });
+  for (const row of splitByInvestment(LAND_DEMO_DISTRIBUTION, invested)) {
+    const transactionId = newId();
+    ctx.move({ id: transactionId, accountId: bank, direction: "money_out", amount: row.amount, at: ctx.at(paidOn, "15:00"), referenceType: LAND_PAYOUT_REFERENCE, referenceId: round.id, description: `First return from share sales · ${row.name}`, by: people.owner, occurredOn: date(paidOn) });
+    rows.add("landProfitPayout", { ...scope, distributionId: round.id, memberId: row.id, investedAmount: row.invested, shareBasisPoints: row.basis_points, amount: row.amount, transactionId });
+  }
   community(ctx, {
     notices: [["Land registration date", "Registration is planned for next month. Please send your ID copy to the office."], ["Shops and flats are on sale", "Twelve shares are sold across the market floor, flats and the penthouse. Investors can refer buyers to the office."], ["Boundary wall completed", "The first part of the boundary wall is finished."]],
     events: [["Members' meeting on the concept plan", "Final concept plan, share sale progress and the balance to the seller", "Community hall, Mohammadpur", 9], ["Land visit for new share buyers", "Bus leaves the office at 9 am", "Meghna Green Land, Sonargaon", 5, "09:00"], ["Meeting with the lawyer", "Deed search result and registration steps", "Ain Sheba Chambers (demo)", -16, "15:00"]],
     poll: ["How should we use the ground floor?", "The architect needs our decision this month.", "Market", "Parking", "Community hall"],
   });
-  return { totalShares: 42, landSettings: { land_name: "Meghna Green Land", location: "Sonargaon, Narayanganj (demo)", mouza: "Char Isapur (fictional)", dag_numbers: "000/00", khatian: "000", area: 33, area_unit: "decimal", seller_name: "Abdul Gafur (demo)", agreed_price: 14_000_000, booking_date: after(0, 10), planned_uses: ["market", "residential"], sale_total_shares: 60, sale_price_per_share: 450_000, sale_launch_date: addDays(today, -28) } };
+  return { totalShares: 42, landSettings: { land_name: "Meghna Green Land", location: "Sonargaon, Narayanganj (demo)", mouza: "Char Isapur (fictional)", dag_numbers: "000/00", khatian: "000", area: 33, area_unit: "decimal", seller_name: "Abdul Gafur (demo)", agreed_price: 10_000_000, booking_date: after(0, 10), planned_uses: ["market", "residential"], sale_launch_date: addDays(today, -28), ...(shareProjectId ? { share_project_id: shareProjectId } : {}) } };
 }

@@ -71,3 +71,20 @@ test('apply writes once, a rerun changes nothing and other organizations are unt
     await assert.rejects(run({ ...options, ownerEmail: 'someone@example.com' }, () => {}), /other login emails/);
   } finally { await prisma.$disconnect(); }
 });
+
+test('the land demo covers the whole journey: investors, costs, categories, buyers in the share project and a profit round', () => {
+  const spec = PROJECTS.find(p => p.type === 'land_development');
+  const { ctx, project } = buildProject(spec, 'tenant', 'land', team, new Date('2026-12-24T12:00:00Z'), { shareProjectId: 'share' });
+  const rows = ctx.rows, investors = rows.list('member').filter(m => m.projectId === 'land'), buyers = rows.list('member').filter(m => m.projectId === 'share');
+  assert.equal(investors.length, 10);
+  assert.equal(buyers.length, rows.list('landShareSale').length);
+  assert.ok(rows.list('landShareSale').every(sale => buyers.some(b => b.id === sale.fundMemberId && b.shares === sale.shares)));
+  assert.equal(project.landSettings.share_project_id, 'share');
+  assert.equal(rows.list('landShareCategory').length, 4);
+  const payouts = rows.list('landProfitPayout'), round = rows.list('landProfitDistribution')[0];
+  assert.equal(payouts.length, 10);
+  assert.equal(payouts.reduce((n, p) => n + p.amount, 0), round.totalAmount);
+  assert.ok(payouts.every(p => rows.list('accountTransaction').some(t => t.id === p.transactionId && t.direction === 'money_out' && t.amount === p.amount)));
+  const landPaid = rows.list('landLink').filter(l => l.purpose === 'land_price').reduce((n, l) => n + rows.list('expense').find(e => e.id === l.entryId).amount, 0);
+  assert.equal(landPaid, project.landSettings.agreed_price, 'the land is fully paid before profit is shared');
+});

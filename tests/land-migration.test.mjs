@@ -49,3 +49,24 @@ test('land share category migration guards categories, buyer plans and buyer doc
     assert.equal((await db.query(`SELECT count(*)::int n FROM land_share_categories`)).rows[0].n, 0);
   } finally { await db.close(); }
 });
+
+test('land profit migration guards payouts and keeps the buyer link when a member is gone', { skip: !runtime }, async () => {
+  const { PGlite } = await import(pathToFileURL(runtime).href), db = new PGlite();
+  try {
+    await db.exec(`CREATE TYPE "ProjectType" AS ENUM ('institute','fund_shares','accounting','billing','construction','payroll_pf');CREATE TABLE projects(id TEXT PRIMARY KEY, project_type "ProjectType" NOT NULL DEFAULT 'fund_shares');CREATE TABLE accounts(id TEXT PRIMARY KEY);CREATE TABLE members(id TEXT PRIMARY KEY);`);
+    for (const name of ['20261224120000_land_development', '20261224190000_land_share_categories', '20261225120000_land_profit_and_share_project']) await db.exec(await readFile(new URL(`../prisma/migrations/${name}/migration.sql`, import.meta.url), 'utf8'));
+    await db.exec(`INSERT INTO projects VALUES ('p','land_development');INSERT INTO accounts VALUES ('a');INSERT INTO members VALUES ('m1'),('m2')`);
+    await db.exec(`INSERT INTO land_profit_distributions(id,tenant_id,project_id,title,distributed_on,total_amount,account_id,request_key,created_by_id) VALUES ('d1','t','p','First return','2026-12-25',1000,'a','k1','u')`);
+    await assert.rejects(db.exec(`INSERT INTO land_profit_distributions(id,tenant_id,project_id,title,distributed_on,total_amount,account_id,request_key,created_by_id) VALUES ('d2','t','p','Again','2026-12-25',1000,'a','k1','u')`), /unique/);
+    await assert.rejects(db.exec(`INSERT INTO land_profit_distributions(id,tenant_id,project_id,title,distributed_on,total_amount,account_id,created_by_id) VALUES ('d3','t','p','Zero','2026-12-25',0,'a','u')`), /check constraint/);
+    await db.exec(`INSERT INTO land_profit_payouts(id,tenant_id,project_id,distribution_id,member_id,invested_amount,share_basis_points,amount) VALUES ('x1','t','p','d1','m1',600,6000,600),('x2','t','p','d1','m2',400,4000,400)`);
+    await assert.rejects(db.exec(`INSERT INTO land_profit_payouts(id,tenant_id,project_id,distribution_id,member_id,invested_amount,share_basis_points,amount) VALUES ('x3','t','p','d1','m1',0,0,0)`), /check constraint/);
+    await assert.rejects(db.exec(`DELETE FROM members WHERE id='m1'`), /foreign key/);
+    await assert.rejects(db.exec(`DELETE FROM accounts WHERE id='a'`), /foreign key/);
+    await db.exec(`INSERT INTO land_share_sales(id,tenant_id,project_id,buyer_name,shares,price_per_share,total_amount,sale_date,created_by_id,updated_at,fund_member_id) VALUES ('s1','t','p','Buyer',1,500,500,'2026-12-24','u',now(),'m2')`);
+    await db.exec(`DELETE FROM land_profit_payouts WHERE member_id='m2'; DELETE FROM members WHERE id='m2'`);
+    assert.equal((await db.query(`SELECT fund_member_id FROM land_share_sales WHERE id='s1'`)).rows[0].fund_member_id, null);
+    await db.exec(`DELETE FROM land_profit_distributions WHERE id='d1'`);
+    assert.equal((await db.query(`SELECT count(*)::int n FROM land_profit_payouts`)).rows[0].n, 0);
+  } finally { await db.close(); }
+});
