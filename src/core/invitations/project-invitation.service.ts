@@ -127,7 +127,11 @@ export function projectSignInOptions(phoneOtpAvailable: boolean) {
     : PROJECT_SIGN_IN_OPTIONS.filter((option) => option.method === "google");
 }
 
-export async function sendProjectInvitationEmail(input: ProjectInvitationEmailInput): Promise<boolean> {
+/**
+ * Subject and body of an invitation email: the Google Play page for Android, the web app for an iPhone or a
+ * computer, and the invitation link for someone who already has the app (it can be an app-only fundnesta:// link).
+ */
+export function projectInvitationEmailContent(input: ProjectInvitationEmailInput) {
   const safeName = escapeHtml(input.inviteeName);
   const safeProjectName = escapeHtml(input.projectName);
   const roleLabel = input.roleLabel ?? input.role;
@@ -149,15 +153,20 @@ export async function sendProjectInvitationEmail(input: ProjectInvitationEmailIn
     ? `Google: continue with the Google account for ${input.email}.`
     : "Google: continue with the Gmail or Google account shared with the project admin.";
 
-  return sendMail({
-    to: input.to,
+  const androidLink = env.app.androidUrl, webLink = env.app.webUrl;
+  const safeAndroidLink = escapeHtml(androidLink), safeWebLink = escapeHtml(webLink);
+  // A separate download page only when one is configured and it is not the same store page.
+  const otherDownload = ![input.invitationLink, androidLink, webLink].includes(input.appDownloadLink) ? input.appDownloadLink : null;
+  return {
     subject: `Join ${input.projectName} on Fund Nesta`,
     text: [
       `Hi ${input.inviteeName},`,
       "",
       `You have been added to ${input.projectName} as ${roleLabel}.`,
-      `Download or open the app: ${input.appDownloadLink}`,
-      `Invitation link: ${input.invitationLink}`,
+      `Android: install Fund Nesta from Google Play: ${androidLink}`,
+      `iPhone or computer: open Fund Nesta in your browser: ${webLink}`,
+      `Already have the app? Open your invitation: ${input.invitationLink}`,
+      ...(otherDownload ? [`Download or open the app: ${otherDownload}`] : []),
       "",
       "Sign in options:",
       googleText,
@@ -169,8 +178,10 @@ export async function sendProjectInvitationEmail(input: ProjectInvitationEmailIn
     html: `
       <p>Hi ${safeName},</p>
       <p>You have been added to <strong>${safeProjectName}</strong> as <strong>${safeRole}</strong>.</p>
-      <p><a href="${safeDownloadLink}">Download or open the Fund Nesta app</a></p>
-      <p><a href="${safeInvitationLink}">Open your invitation</a></p>
+      <p><strong>Android:</strong> <a href="${safeAndroidLink}">Install Fund Nesta from Google Play</a></p>
+      <p><strong>iPhone or computer:</strong> <a href="${safeWebLink}">Open Fund Nesta in your browser</a></p>
+      <p>Already have the app? <a href="${safeInvitationLink}">Open your invitation</a></p>
+      ${otherDownload ? `<p><a href="${safeDownloadLink}">Download or open the Fund Nesta app</a></p>` : ""}
       <p>Sign in options:</p>
       <ul>
         <li>Google: ${safeEmail ? `continue with <strong>${safeEmail}</strong>.` : "continue with the Gmail or Google account shared with the project admin."}</li>
@@ -179,5 +190,9 @@ export async function sendProjectInvitationEmail(input: ProjectInvitationEmailIn
       <p>${escapeHtml(otpLine)}</p>
       <p>${escapeHtml(portalDescription)}</p>
     `
-  });
+  };
+}
+
+export async function sendProjectInvitationEmail(input: ProjectInvitationEmailInput): Promise<boolean> {
+  return sendMail({ to: input.to, ...projectInvitationEmailContent(input) });
 }

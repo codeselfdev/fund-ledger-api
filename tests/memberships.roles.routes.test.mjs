@@ -91,7 +91,7 @@ const app = express();
   installAccountReadFixtures(prisma);
 app.use(express.json());
   app.use((req, _res, next) => {
-    req.auth = { tenantId: 'tenant', projectId: 'project', userId: 'owner', memberId: null, roles: ['owner'] };
+    req.auth = { tenantId: 'tenant', projectId: 'project', userId: req.header('x-actor') ?? 'owner', memberId: null, roles: (req.header('x-role') ?? 'owner').split(',') };
     next();
   });
   app.use('/v1/memberships', membershipsRouter);
@@ -214,4 +214,33 @@ test('granting an existing member accountant access does not enroll the acting o
   assert.equal(members[0].userId, user.id);
   assert.deepEqual(memberships.filter(row => row.userId === 'owner').map(row => ({ role: row.role, memberId: row.memberId })), [{ role: 'owner', memberId: null }]);
   assert.deepEqual(memberships.filter(row => row.userId === user.id).map(row => row.role).sort(), ['accountant', 'member']);
+});
+
+async function as(role, path, method, body) {
+  const response = await fetch(url + path, { method, headers: { 'content-type': 'application/json', 'x-role': role, 'x-actor': `${role}-user` }, body: JSON.stringify(body) });
+  return { status: response.status, body: await response.json() };
+}
+
+test('only an owner can make someone an admin, and nobody is given ownership here', async () => {
+  const byAdmin = await as('admin', '', 'POST', { user_id: user.id, role: 'admin' });
+  assert.equal(byAdmin.status, 403); assert.match(byAdmin.body.error, /owner can add or remove admins/);
+  assert.equal(memberships.length, 0);
+  for (const actor of ['owner', 'admin']) {
+    const owner = await as(actor, '', 'POST', { user_id: user.id, role: 'owner' });
+    assert.equal(owner.status, 403, `${actor} cannot give ownership`); assert.equal(memberships.length, 0);
+  }
+  assert.equal((await as('admin', '', 'POST', { user_id: user.id, role: 'accountant' })).status, 201, 'admins still manage other roles');
+  assert.equal((await as('owner', '', 'POST', { user_id: user.id, role: 'admin' })).status, 201);
+});
+
+test('an admin cannot remove, demote or restore another admin or an owner', async () => {
+  memberships.push({ id: 'm-admin', tenantId: 'tenant', projectId: 'project', userId: 'someone', role: 'admin', isActive: true, customRoleId: null },
+    { id: 'm-owner', tenantId: 'tenant', projectId: 'project', userId: 'founder', role: 'owner', isActive: true, customRoleId: null },
+    { id: 'm-old-admin', tenantId: 'tenant', projectId: 'project', userId: 'former', role: 'admin', isActive: false, customRoleId: null });
+  for (const [path, body] of [['/m-admin', { is_active: false }], ['/m-admin', { role: 'accountant' }], ['/m-owner', { is_active: false }], ['/m-owner', { role: 'admin' }], ['/m-old-admin', { is_active: true }]]) {
+    const res = await as('admin', path, 'PATCH', body);
+    assert.equal(res.status, 403, `${path} ${JSON.stringify(body)}`);
+  }
+  assert.equal((await as('owner', '/m-owner', 'PATCH', { role: 'admin' })).status, 403, "an owner's role is not changed here");
+  assert.deepEqual(memberships.map(row => [row.id, row.role, row.isActive]), [['m-admin', 'admin', true], ['m-owner', 'owner', true], ['m-old-admin', 'admin', false]]);
 });

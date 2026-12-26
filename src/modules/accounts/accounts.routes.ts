@@ -11,7 +11,7 @@ import { validateBody, validateParams } from "../../core/validation/validate.js"
 import { writeAccountTransactionAudit, writeAudit } from "../../core/audit/audit.service.js";
 import { createAccountTransfer } from "../transfers/transfer.service.js";
 
-import { accountBankData, accountSetupInputSchema } from "../../core/validation/account.schemas.js";
+import { accountBankData, accountSetupInputSchema, accountUpdateInputSchema, suggestedBankAccountName, visibleAccountNumber, visibleText } from "../../core/validation/account.schemas.js";
 
 const router = Router();
 
@@ -200,6 +200,84 @@ router.get("/", requireProject, requireRoles("any"), asyncHandler(async (req, re
   });
   const total = accounts.reduce((sum, account) => sum + account.balance, 0);
   return ok(res, { accounts, total_balance: total });
+}));
+
+type StoredBank = { bankName: string | null; accountName: string | null; accountNumber: string | null; branchName: string | null };
+
+function suggestedName(bank: StoredBank) {
+  return bank.bankName && bank.branchName && bank.accountNumber
+    ? suggestedBankAccountName({ bank_name: bank.bankName, branch_name: bank.branchName, account_number: bank.accountNumber })
+    : null;
+}
+
+function visibleBank(bank: StoredBank): StoredBank {
+  const clean = (value: string | null) => value == null ? null : visibleText(value).trim() || null;
+  return { bankName: clean(bank.bankName), accountName: clean(bank.accountName), branchName: clean(bank.branchName),
+    accountNumber: bank.accountNumber == null ? null : visibleAccountNumber(bank.accountNumber).trim() || null };
+}
+
+const accountSummary = (account: StoredBank & { name: string; isDefault: boolean }) => ({
+  name: account.name, is_default: account.isDefault, bank_name: account.bankName, account_name: account.accountName,
+  account_number: account.accountNumber, branch_name: account.branchName
+});
+
+// Edit an account after it was created: its label, its bank details, or make it the default. Balances stay as they are.
+router.patch("/:id", requireProject, requireRoles("accountant", "admin"), validateParams(idParamSchema), validateBody(accountUpdateInputSchema), asyncHandler(async (req, res) => {
+  const auth = requireProjectContext(req);
+  const { id } = req.params as z.infer<typeof idParamSchema>;
+  const body = req.body as z.infer<typeof accountUpdateInputSchema>;
+  const current = await prisma.account.findFirst({ where: { id, tenantId: auth.tenantId, projectId: auth.projectId } });
+  if (!current) throw notFound("Account not found");
+
+  const bankEdit = [body.bank_name, body.account_name, body.account_number, body.branch_name].some(value => value !== undefined);
+  if (current.type !== "bank" && (bankEdit || body.name === null)) throw badRequest("Only bank accounts have bank details");
+
+  // Saving bank details also clears invisible characters already stored in the fields left unchanged.
+  const cleaned = visibleBank(current);
+  const nextBank: StoredBank | null = bankEdit ? {
+    bankName: body.bank_name ?? cleaned.bankName,
+    accountName: body.account_name ?? cleaned.accountName,
+    accountNumber: body.account_number ?? cleaned.accountNumber,
+    branchName: body.branch_name ?? cleaned.branchName
+  } : null;
+  // A label that was only ever the suggestion follows the bank details; a label someone chose is kept.
+  const labelWasSuggested = current.type === "bank" && [suggestedName(current), suggestedName(cleaned)].includes(current.name);
+  let name = current.name;
+  if (body.name !== undefined) name = body.name ?? suggestedName(nextBank ?? cleaned) ?? current.name;
+  else if (nextBank && labelWasSuggested) name = suggestedName(nextBank) ?? current.name;
+
+  if (name !== current.name && await prisma.account.findFirst({ where: { projectId: auth.projectId, name, id: { not: id } } })) {
+    throw conflict("An account with this name already exists");
+  }
+  const makeDefault = body.is_default === true && !current.isDefault;
+  const changed = name !== current.name || makeDefault || (nextBank !== null && (Object.keys(nextBank) as (keyof StoredBank)[]).some(key => nextBank[key] !== current[key]));
+  if (!changed) return ok(res, current);
+
+  const updated = await prisma.$transaction(async (tx) => {
+    if (makeDefault) {
+      await tx.account.updateMany({
+        where: { tenantId: auth.tenantId, projectId: auth.projectId, isDefault: true, id: { not: id } },
+        data: { isDefault: false }
+      });
+    }
+    return tx.account.update({
+      where: { id },
+      data: { name, ...(nextBank ?? {}), ...(makeDefault ? { isDefault: true } : {}) }
+    });
+  });
+
+  await writeAudit({
+    tenantId: auth.tenantId,
+    projectId: auth.projectId,
+    actorUserId: auth.userId,
+    action: makeDefault && !bankEdit && name === current.name ? "account.made_default" : "account.updated",
+    entityType: "account",
+    entityId: updated.id,
+    before: accountSummary(current),
+    after: accountSummary(updated)
+  });
+
+  return ok(res, updated);
 }));
 
 router.post("/:id/adjust", requireProject, requireRoles("accountant", "admin"), validateParams(idParamSchema), validateBody(adjustAccountSchema), asyncHandler(async (req, res) => {

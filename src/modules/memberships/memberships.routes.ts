@@ -14,6 +14,7 @@ import { ensureUserProjectMember, ensureUserProjectMemberRecord } from "../../co
 import { idParamSchema } from "../../core/validation/common.schemas.js";
 import { validateBody, validateParams } from "../../core/validation/validate.js";
 import { writeAudit } from "../../core/audit/audit.service.js";
+import { assertRoleGrantAllowed } from "./role-grant.policy.js";
 import { issueOtp } from "../auth/auth.service.js";
 import {
   buildProjectInvitationLink,
@@ -82,6 +83,7 @@ router.post("/", requireProject, requireRoles("owner", "admin"), validateBody(cr
   });
 
   if (body.custom_role_id && body.role !== 'auditor') throw badRequest('Custom role assignments use the auditor storage role');
+  assertRoleGrantAllowed({ actorRoles: auth.roles, nextRole: body.role });
   const result = await prisma.$transaction(async (tx) => {
     if (body.custom_role_id) {
       const role = await tx.projectRole.updateMany({ where: { id: body.custom_role_id, projectId: auth.projectId, tenantId: auth.tenantId }, data: { updatedAt: new Date() } });
@@ -278,6 +280,7 @@ router.patch("/:id", requireProject, requireRoles("owner", "admin"), validatePar
     where: { id, tenantId: auth.tenantId, projectId: auth.projectId }
   });
   if (!before) throw notFound("Membership not found");
+  assertRoleGrantAllowed({ actorRoles: auth.roles, currentRole: before.role, currentActive: before.isActive, nextRole: body.role ?? before.role, nextActive: body.is_active ?? before.isActive });
 
   const nextCustomRoleId = body.custom_role_id !== undefined ? body.custom_role_id : body.role !== undefined ? null : before.customRoleId;
   if (nextCustomRoleId && (body.role ?? before.role) !== 'auditor') throw badRequest('Custom role assignments use the auditor storage role');

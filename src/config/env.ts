@@ -81,7 +81,11 @@ export const env = {
   },
   app: {
     inviteUrl: optional("APP_INVITE_URL"),
-    downloadUrl: optional("APP_DOWNLOAD_URL") ?? optional("PUBLIC_APP_URL")
+    downloadUrl: optional("APP_DOWNLOAD_URL") ?? optional("PUBLIC_APP_URL"),
+    /** The Android app's store page, put in every invitation email. */
+    androidUrl: optional("ANDROID_APP_URL") ?? "https://play.google.com/store/apps/details?id=com.fundnesta.appnesta.app",
+    /** The web app, for invitees on an iPhone or a computer. */
+    webUrl: optional("WEB_APP_URL") ?? "https://fundnesta.appnesta.com"
   },
   googleOAuth: {
     clientId:
