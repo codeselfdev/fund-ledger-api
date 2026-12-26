@@ -247,6 +247,7 @@ enum DepositApprovalRoute {
 }
 
 model Project {
+  shareTransfers ShareTransfer[]
   landSettings Json? @map("land_settings")
   landStages LandStage[]
   landLinks LandLink[]
@@ -583,16 +584,21 @@ model ProjectMembership {
 }
 
 model Member {
+  shareTransfersOut ShareTransfer[] @relation("ShareTransferSeller")
+  shareTransfersIn ShareTransfer[] @relation("ShareTransferBuyer")
   mid       String?
   id        String       @id @default(cuid())
   tenantId  String       @map("tenant_id")
   projectId String       @map("project_id")
   userId    String?      @map("user_id")
   name      String
-  mobile    String
+  /// Optional: a member without their own phone is reached through a guardian.
+  mobile    String?
   email     String?
   address   String?
   profile   Json?
+  /// People who act for the member: [{ name, relation?, mobile? }], at most three.
+  guardians Json         @default("[]")
   shares    Int
   status    MemberStatus @default(active)
   createdAt DateTime     @default(now()) @map("created_at")
@@ -818,6 +824,8 @@ model Deposit {
   rejectedById   String?       @map("rejected_by_id")
   rejectReason   String?       @map("reject_reason")
   confirmedAt    DateTime?     @map("confirmed_at")
+  /// Received before the account's opening balance was set: it settles dues but never moved the account.
+  beforeOpeningBalance Boolean @default(false) @map("before_opening_balance")
   createdAt      DateTime      @default(now()) @map("created_at")
   updatedAt      DateTime      @updatedAt @map("updated_at")
 
@@ -904,6 +912,8 @@ model Expense {
   paidAccountId String?         @map("paid_account_id")
   rejectReason  String?         @map("reject_reason")
   paidAt        DateTime?       @map("paid_at")
+  /// Paid before the account's opening balance was set: it is part of the history, never taken from the account.
+  beforeOpeningBalance Boolean @default(false) @map("before_opening_balance")
   createdAt     DateTime        @default(now()) @map("created_at")
   updatedAt     DateTime        @updatedAt @map("updated_at")
 
@@ -1125,6 +1135,7 @@ model SaleItem {
 }
 
 model Account {
+  shareTransferFees ShareTransfer[] @relation("ShareTransferFees")
   id        String      @id @default(cuid())
   tenantId  String      @map("tenant_id")
   projectId String      @map("project_id")
@@ -4686,4 +4697,62 @@ model LandAllocationDraw {
 
   @@index([tenantId, projectId, categoryId])
   @@map("land_allocation_draws")
+}
+
+enum ShareTransferStatus {
+  requested
+  completed
+  rejected
+  cancelled
+}
+
+/// Who keeps the unpaid installments that belong to the shares being transferred.
+enum ShareTransferDues {
+  seller
+  buyer
+}
+
+enum ShareTransferFeePayer {
+  seller
+  buyer
+}
+
+/// A shareholder in a fund project selling some or all of their shares to another member or a new person.
+model ShareTransfer {
+  id               String                 @id @default(cuid())
+  tenantId         String                 @map("tenant_id")
+  projectId        String                 @map("project_id")
+  status           ShareTransferStatus    @default(requested)
+  sellerMemberId   String                 @map("seller_member_id")
+  buyerMemberId    String?                @map("buyer_member_id")
+  shares           Int
+  /// The price the seller and buyer agreed between themselves: recorded only, the project's money does not move.
+  price            Int?
+  duesTo           ShareTransferDues      @default(seller) @map("dues_to")
+  /// Unpaid installment amount moved from the seller to the buyer.
+  movedDue         Int                    @default(0) @map("moved_due")
+  feeAmount        Int                    @default(0) @map("fee_amount")
+  feePaidBy        ShareTransferFeePayer? @map("fee_paid_by")
+  feeAccountId     String?                @map("fee_account_id")
+  feeTransactionId String?                @map("fee_transaction_id")
+  /// A transfer from before the project used Fund Nesta: kept as history, no shares or dues were moved.
+  pastRecord       Boolean                @default(false) @map("past_record")
+  note             String?
+  decisionNote     String?                @map("decision_note")
+  requestedById    String?                @map("requested_by_id")
+  decidedById      String?                @map("decided_by_id")
+  transferredOn    DateTime?              @db.Date @map("transferred_on")
+  requestKey       String?                @unique @map("request_key")
+  createdAt        DateTime               @default(now()) @map("created_at")
+  updatedAt        DateTime               @updatedAt @map("updated_at")
+
+  project    Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  seller     Member   @relation("ShareTransferSeller", fields: [sellerMemberId], references: [id], onDelete: Cascade)
+  buyer      Member?  @relation("ShareTransferBuyer", fields: [buyerMemberId], references: [id], onDelete: Cascade)
+  feeAccount Account? @relation("ShareTransferFees", fields: [feeAccountId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, projectId, status])
+  @@index([sellerMemberId])
+  @@index([buyerMemberId])
+  @@map("share_transfers")
 }

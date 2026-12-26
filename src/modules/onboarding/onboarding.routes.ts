@@ -1,4 +1,5 @@
 import { subscriptionContext } from "../../core/subscription/subscription.repository.js";
+import { guardiansForSave, memberGuardiansSchema, optionalMemberMobile } from "../members/member-contact.js";
 import { tenantAccounts } from "../../core/identity/tenant-accounts.js";
 import { settingsSchema as instituteSettingsSchema } from '../institute/institute.policy.js';
 import { assertSignupMobileAvailable, signupMobile } from "../auth/signup-contact.js";
@@ -85,10 +86,11 @@ const accountsSetupSchema = z.object({
 
 const shareholderSchema = z.object({
   name: z.string().min(2),
-  mobile: z.string().min(6),
+  mobile: optionalMemberMobile,
   shares: z.number().int().positive(),
   address: z.string().optional(),
-  email: z.string().email().optional()
+  email: z.string().email().optional(),
+  guardians: memberGuardiansSchema.optional()
 });
 
 const shareholdersSetupSchema = z.object({
@@ -722,10 +724,12 @@ router.post("/shareholders", authenticate, requireActiveSubscription, requirePro
   const auth = requireProjectContext(req);
   assertOwnerOnboarding(auth.roles);
   const body = req.body as z.infer<typeof shareholdersSetupSchema>;
+  // A shareholder without their own mobile is always a new record, reached through a guardian.
   const normalizedMembers = body.members.map((member) => ({
     ...member,
-    mobile: member.mobile.trim()
+    mobile: member.mobile?.trim() || null
   }));
+  const withMobile = normalizedMembers.flatMap((member) => member.mobile ? [member.mobile] : []);
 
   const progress = await prisma.onboardingProgress.findUnique({
     where: { tenantId: auth.tenantId },
@@ -736,11 +740,11 @@ router.post("/shareholders", authenticate, requireActiveSubscription, requirePro
   assertStepCompleted(progress.accountsStepStatus, "Accounts setup");
 
   const seenMobiles = new Set<string>();
-  for (const member of normalizedMembers) {
-    if (seenMobiles.has(member.mobile)) {
-      throw badRequest("Duplicate member mobile numbers in payload", { mobile: member.mobile });
+  for (const mobile of withMobile) {
+    if (seenMobiles.has(mobile)) {
+      throw badRequest("Duplicate member mobile numbers in payload", { mobile });
     }
-    seenMobiles.add(member.mobile);
+    seenMobiles.add(mobile);
   }
 
   const [project, existingMembers, sharesAggregate] = await Promise.all([
@@ -752,7 +756,7 @@ router.post("/shareholders", authenticate, requireActiveSubscription, requirePro
       where: {
         tenantId: auth.tenantId,
         projectId: progress.projectId,
-        mobile: { in: normalizedMembers.map((member) => member.mobile) }
+        mobile: { in: withMobile }
       },
       select: { id: true, mobile: true, shares: true, status: true }
     }),
@@ -762,7 +766,7 @@ router.post("/shareholders", authenticate, requireActiveSubscription, requirePro
     })
   ]);
 
-  const existingByMobile = new Map(existingMembers.map((member) => [member.mobile.trim(), member]));
+  const existingByMobile = new Map(existingMembers.flatMap((member) => member.mobile ? [[member.mobile.trim(), member] as const] : []));
   const existingShares = sharesAggregate._sum.shares ?? 0;
   const incomingShares = normalizedMembers.reduce((sum, member) => sum + member.shares, 0);
   const matchedActiveShares = existingMembers.reduce((sum, member) =>
@@ -779,7 +783,7 @@ router.post("/shareholders", authenticate, requireActiveSubscription, requirePro
     const upsertedMembers: Array<{
       id: string;
       name: string;
-      mobile: string;
+      mobile: string | null;
       email: string | null;
       shares: number;
       status: string;
@@ -789,13 +793,14 @@ router.post("/shareholders", authenticate, requireActiveSubscription, requirePro
     let updatedCount = 0;
 
     for (const member of normalizedMembers) {
-      const existingMember = existingByMobile.get(member.mobile) ?? null;
+      const mobile = member.mobile;
+      const existingMember = mobile ? existingByMobile.get(mobile) ?? null : null;
 
-      const user = await tenantAccounts(tx).upsert({
+      const user = mobile ? await tenantAccounts(tx).upsert({
         where: {
           tenantId_mobile: {
             tenantId: auth.tenantId,
-            mobile: member.mobile
+            mobile
           }
         },
         update: {
@@ -805,67 +810,71 @@ router.post("/shareholders", authenticate, requireActiveSubscription, requirePro
         create: {
           tenantId: auth.tenantId,
           name: member.name,
-          mobile: member.mobile,
+          mobile,
           email: member.email
         }
-      });
+      }) : null;
 
       const savedMember = existingMember
         ? await tx.member.update({
           where: { id: existingMember.id },
           data: {
-            userId: user.id,
+            userId: user?.id ?? null,
             name: member.name,
-            mobile: member.mobile,
+            mobile,
             email: member.email,
             address: member.address,
             shares: member.shares,
-            status: "active"
+            status: "active",
+            guardians: guardiansForSave(member.guardians)
           }
         })
         : await tx.member.create({
           data: {
             tenantId: auth.tenantId,
             projectId: progress.projectId,
-            userId: user.id,
+            userId: user?.id ?? null,
             name: member.name,
-            mobile: member.mobile,
+            mobile,
             email: member.email,
             address: member.address,
-            shares: member.shares
+            shares: member.shares,
+            guardians: guardiansForSave(member.guardians) ?? []
           }
         });
 
       if (existingMember) updatedCount += 1;
       else createdCount += 1;
 
-      await tx.projectMembership.upsert({
-        where: {
-          projectId_userId_role: {
+      if (user) {
+        await tx.projectMembership.upsert({
+          where: {
+            projectId_userId_role: {
+              projectId: progress.projectId,
+              userId: user.id,
+              role: "member"
+            }
+          },
+          update: { memberId: savedMember.id, isActive: true },
+          create: {
+            tenantId: auth.tenantId,
             projectId: progress.projectId,
             userId: user.id,
+            memberId: savedMember.id,
             role: "member"
           }
-        },
-        update: { memberId: savedMember.id, isActive: true },
-        create: {
-          tenantId: auth.tenantId,
-          projectId: progress.projectId,
-          userId: user.id,
-          memberId: savedMember.id,
-          role: "member"
-        }
-      });
+        });
 
-      await tx.projectMembership.updateMany({
-        where: {
-          tenantId: auth.tenantId,
-          projectId: progress.projectId,
-          userId: user.id,
-          memberId: null
-        },
-        data: { memberId: savedMember.id }
-      });
+        await tx.projectMembership.updateMany({
+          where: {
+            tenantId: auth.tenantId,
+            projectId: progress.projectId,
+            userId: user.id,
+            memberId: null
+          },
+          data: { memberId: savedMember.id }
+        });
+      }
 
       upsertedMembers.push({
         id: savedMember.id,
@@ -874,7 +883,7 @@ router.post("/shareholders", authenticate, requireActiveSubscription, requirePro
         email: savedMember.email,
         shares: savedMember.shares,
         status: savedMember.status,
-        otpRequired: !existingMember
+        otpRequired: !existingMember && !!savedMember.mobile
       });
     }
 
@@ -907,7 +916,7 @@ router.post("/shareholders", authenticate, requireActiveSubscription, requirePro
 
   const membersWithOtp = [];
   for (const member of upsertedMembers) {
-    if (!member.otpRequired) {
+    if (!member.otpRequired || !member.mobile) {
       membersWithOtp.push({
         id: member.id,
         name: member.name,

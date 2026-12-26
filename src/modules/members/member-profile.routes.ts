@@ -7,7 +7,9 @@ import { z } from "zod";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../../core/prisma/client.js";
 import { asyncHandler } from "../../core/http/async-handler.js";
-import { badRequest, forbidden, notFound } from "../../core/http/api-error.js";
+import { badRequest, conflict, forbidden, notFound } from "../../core/http/api-error.js";
+import { tenantAccounts } from "../../core/identity/tenant-accounts.js";
+import { guardiansForSave } from "./member-contact.js";
 import { ok } from "../../core/http/response.js";
 import { requireProject, requireRoles } from "../../core/security/auth.middleware.js";
 import { requireProjectContext, isSelfOrRole } from "../../core/security/auth.context.js";
@@ -48,17 +50,35 @@ router.patch("/:id/profile", requireProject, requireRoles("any"), validateParams
   const { auth, member } = await memberFor(req, true);
   const body = req.body as z.infer<typeof profilePatchSchema>;
   assertProfileEditAllowed(auth, member.id, body);
-  const { name, mobile, email, address, ...fields } = body;
+  const { name, mobile, email, address, guardians, mid, ...fields } = body;
+  if (mid && await prisma.member.findFirst({ where: { tenantId: auth.tenantId, projectId: auth.projectId, id: { not: member.id }, mid: { equals: mid, mode: "insensitive" } }, select: { id: true } })) {
+    throw conflict("Another member already uses this member ID");
+  }
   const updated = await prisma.$transaction(async (tx) => {
     // Serialize profile/photo updates so concurrent edits preserve unrelated fields.
     await tx.$queryRaw`SELECT id FROM members WHERE id = ${member.id} FOR UPDATE`;
     const current = await tx.member.findUniqueOrThrow({ where: { id: member.id } });
     const profile = current.profile && typeof current.profile === "object" && !Array.isArray(current.profile) ? current.profile : {};
-    const updated = await tx.member.update({ where: { id: member.id }, data: {
-      name, mobile, email, address,
+    let updated = await tx.member.update({ where: { id: member.id }, data: {
+      name, mobile, email, address, mid,
+      guardians: guardiansForSave(guardians),
       profile: { ...profile, ...fields } as Prisma.InputJsonValue
     } });
     // Member contact details are project-local; editing them does not replace login identity.
+    // A member who had no mobile, and so no login, gets one when their first mobile is added here.
+    // An unlinked member who already had a mobile is never matched to an account by guesswork.
+    if (!updated.userId && !current.mobile && updated.mobile && updated.status === "active") {
+      const login = await tenantAccounts(tx).upsert({
+        where: { tenantId_mobile: { tenantId: auth.tenantId, mobile: updated.mobile } },
+        update: {}, create: { tenantId: auth.tenantId, name: updated.name, mobile: updated.mobile, email: updated.email }
+      });
+      updated = await tx.member.update({ where: { id: member.id }, data: { userId: login.id } });
+      await tx.projectMembership.upsert({
+        where: { projectId_userId_role: { projectId: auth.projectId, userId: login.id, role: "member" } },
+        update: { memberId: member.id, isActive: true },
+        create: { tenantId: auth.tenantId, projectId: auth.projectId, userId: login.id, memberId: member.id, role: "member" }
+      });
+    }
     return updated;
   });
   await writeAudit({ tenantId: auth.tenantId, projectId: auth.projectId, actorUserId: auth.userId, action: "member.profile_updated", entityType: "member", entityId: member.id,

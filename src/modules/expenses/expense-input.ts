@@ -32,7 +32,11 @@ export const expenseBodySchema = z.object({
   expense_date: z.string().refine(isCalendarDate, "Use a valid YYYY-MM-DD expense date")
     .refine(value => value <= dhakaToday(), "Expense date cannot be in the future").optional(),
   account_id: z.string().min(1),
-  doc_file_id: z.string().optional()
-}).refine(value => !value.repeat || !!value.request_key, { message: "request_key is required for a repeating expense", path: ["request_key"] }).refine(value => value.category != null || value.category_def_id != null, {
+  doc_file_id: z.string().optional(),
+  /** Paid before this account's opening balance was set: record it as history, take nothing from the account. */
+  before_opening_balance: z.boolean().default(false)
+}).refine(value => !value.before_opening_balance || !value.repeat, { message: "A repeating bill cannot be recorded as paid before the opening balance", path: ["before_opening_balance"] })
+  .refine(value => !value.before_opening_balance || !!value.expense_date, { message: "Enter the date this expense was paid", path: ["expense_date"] })
+  .refine(value => !value.repeat || !!value.request_key, { message: "request_key is required for a repeating expense", path: ["request_key"] }).refine(value => value.category != null || value.category_def_id != null, {
   message: "category or category_def_id is required", path: ["category"]
 });

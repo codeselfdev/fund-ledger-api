@@ -143,6 +143,9 @@ router.post("/", requireProject, requireRoles("owner", "staff", "cashier", "memb
   const isOwnerOrAdmin = !body.repeat && (auth.roles.includes("owner") || auth.roles.includes("admin"));
   const isAccountant = !body.repeat && !isOwnerOrAdmin && auth.roles.includes("accountant");
   const status: ExpenseStatus = isOwnerOrAdmin ? "paid" : isAccountant ? "approved" : "pending";
+  // An expense from before the opening balance is already reflected in it: never debit the account again.
+  const historical = body.before_opening_balance;
+  if (historical && (!isOwnerOrAdmin || postedByInvestor)) throw forbidden("Only an owner or admin can record expenses paid before the opening balance.");
 
   const result = await prisma.$transaction(async (tx) => {
     let requestPayload: string | undefined;
@@ -155,7 +158,7 @@ router.post("/", requireProject, requireRoles("owner", "staff", "cashier", "memb
       }
     }
     let updatedAccount = null;
-    if (isOwnerOrAdmin) {
+    if (isOwnerOrAdmin && !historical) {
       const debit = await tx.account.updateMany({
         where: { id: account.id, tenantId: auth.tenantId, projectId: auth.projectId, balance: { gte: body.amount } },
         data: { balance: { decrement: body.amount } }
@@ -194,7 +197,8 @@ router.post("/", requireProject, requireRoles("owner", "staff", "cashier", "memb
         status,
         createdById: auth.userId,
         approvedById: status === "pending" ? null : auth.userId,
-        ...(isOwnerOrAdmin ? { disbursedById: auth.userId, paidAccountId: account.id, paidAt: new Date() } : {})
+        ...(isOwnerOrAdmin ? { disbursedById: auth.userId, paidAccountId: account.id, paidAt: historical ? new Date(`${body.expense_date}T06:00:00Z`) : new Date() } : {}),
+        beforeOpeningBalance: historical
       }
     });
     if (bill) await tx.recurringExpensePeriod.create({ data: { billId: bill.id, dueDate: toExpenseDate(period), status: "recorded", expenseId: expense.id, actorUserId: auth.userId } });
@@ -221,7 +225,7 @@ router.post("/", requireProject, requireRoles("owner", "staff", "cashier", "memb
     tenantId: auth.tenantId,
     projectId: auth.projectId,
     actorUserId: auth.userId,
-    action: isOwnerOrAdmin ? "expense.posted" : isAccountant ? "expense.approved" : "expense.submitted",
+    action: historical ? "expense.recorded_before_opening_balance" : isOwnerOrAdmin ? "expense.posted" : isAccountant ? "expense.approved" : "expense.submitted",
     entityType: "expense",
     entityId: expense.id,
     after: expense
@@ -237,7 +241,9 @@ router.post("/", requireProject, requireRoles("owner", "staff", "cashier", "memb
     });
   }
 
-  if (isOwnerOrAdmin) {
+  if (historical) {
+    // History from before the opening balance is recorded quietly.
+  } else if (isOwnerOrAdmin) {
     await announcePaidExpense({ tenantId: auth.tenantId, projectId: auth.projectId, actorUserId: auth.userId, expense });
   } else if (isAccountant) {
     await notifyProjectMembers({

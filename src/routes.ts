@@ -46,6 +46,7 @@ import { salesRouter } from "./modules/sales/sales.routes.js";
 import { vendorsRouter } from "./modules/vendors/vendors.routes.js";
 import { memberProfileRouter } from "./modules/members/member-profile.routes.js";
 import { membersRouter } from "./modules/members/members.routes.js";
+import { shareTransfersRouter } from "./modules/members/share-transfers.routes.js";
 import { memberDocumentsRouter } from "./modules/member-documents/member-documents.routes.js";
 import { membershipsRouter } from "./modules/memberships/memberships.routes.js";
 import { penaltiesRouter } from "./modules/penalties/penalties.routes.js";
@@ -100,6 +101,7 @@ export function registerRoutes(app: Express) {
   app.use("/v1/members", memberProfileRouter);
   app.use("/v1/members", memberInvitationRouter);
   app.use("/v1/members", membersRouter);
+  app.use("/v1/share-transfers", shareTransfersRouter);
   app.use("/v1", depositDelegatesRouter);
   app.use("/v1", memberDocumentsRouter);
   app.use("/v1/memberships", membershipsRouter);

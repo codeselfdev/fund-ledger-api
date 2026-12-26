@@ -25,7 +25,8 @@ async function plan(tx: Prisma.TransactionClient, a: Scope, kind: ReversalKind, 
     if (row.status !== 'paid') blockers.push('Only a paid expense can be reversed.');
     if (row.recurringBillId || await tx.constructionCostAllocation.count({ where: { ...scope, expenseId: id } })) blockers.push('This expense is linked to a recurring bill or construction costs. Resolve those records first.');
     originals = await tx.accountTransaction.findMany({ where: { ...scope, referenceType: 'expense', referenceId: id } });
-    if (originals.length !== 1 || originals[0]?.amount !== row.amount || originals[0]?.direction !== 'money_out') blockers.push('The expense cash posting is incomplete or ambiguous.');
+    // An expense from before the opening balance never moved the account, so undoing it moves nothing either.
+    if (row.beforeOpeningBalance ? originals.length !== 0 : originals.length !== 1 || originals[0]?.amount !== row.amount || originals[0]?.direction !== 'money_out') blockers.push('The expense cash posting is incomplete or ambiguous.');
   } else if (kind === 'deposit') {
     deposit = await tx.deposit.findFirst({ where: { ...scope, id } });
     if (!deposit) throw notFound('Deposit not found');
@@ -38,7 +39,7 @@ async function plan(tx: Prisma.TransactionClient, a: Scope, kind: ReversalKind, 
     if (deposit.allocate === 'advance' && allocations.some(r => r.amount > 0)) blockers.push('This advance has been used. Undo its allocations before reversing it.');
     if (deposit.allocate !== 'advance' && (allocations.reduce((n,r) => n+r.amount,0) !== deposit.amount || allocations.some(r => r.principalAmount === null || r.penaltyAmount === null || r.principalAmount < 0 || r.penaltyAmount < 0 || r.principalAmount! + r.penaltyAmount! !== r.amount))) blockers.push('This legacy deposit has no exact principal/penalty snapshot. It requires an accountant-reviewed correction.');
     originals = await tx.accountTransaction.findMany({ where: { ...scope, referenceType: 'deposit', referenceId: id } });
-    if (originals.length !== 1 || originals[0]?.amount !== deposit.amount || originals[0]?.direction !== 'money_in') blockers.push('The deposit cash posting is incomplete or ambiguous.');
+    if (deposit.beforeOpeningBalance ? originals.length !== 0 : originals.length !== 1 || originals[0]?.amount !== deposit.amount || originals[0]?.direction !== 'money_in') blockers.push('The deposit cash posting is incomplete or ambiguous.');
   } else {
     const row = await tx.fixedAsset.findFirst({ where: { ...scope, id } });
     if (!row) throw notFound('Asset not found');

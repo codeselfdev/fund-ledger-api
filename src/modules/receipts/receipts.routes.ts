@@ -100,7 +100,7 @@ router.get("/receipts/:id/pdf", requireProject, requireRoles("any"), validatePar
     amount: receipt.amount,
     issuedAt: receipt.issuedAt,
     memberName: receipt.member.name,
-    memberMobile: receipt.member.mobile,
+    memberMobile: receipt.member.mobile ?? "—",
     memberAddress: receipt.member.address,
     projectName: receipt.project.name,
     projectAddress: receipt.project.address,

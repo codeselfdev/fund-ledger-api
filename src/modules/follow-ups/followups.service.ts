@@ -1,4 +1,5 @@
 import type { CommitmentStatus, PaymentCommitment, Prisma } from "@prisma/client";
+import { memberContact } from "../members/member-contact.js";
 import { prisma } from "../../core/prisma/client.js";
 import { calculateDueBalance } from "../members/member-settlement.service.js";
 import { getMemberOutstanding } from "../dues/outstanding.service.js";
@@ -25,11 +26,14 @@ export function commitmentPayload(commitment: PaymentCommitment, now = new Date(
   };
 }
 
-function memberPayload(member: { id: string; name: string; mobile: string; shares: number; profile: Prisma.JsonValue | null }) {
+function memberPayload(member: { id: string; name: string; mobile: string | null; guardians?: Prisma.JsonValue; shares: number; profile: Prisma.JsonValue | null }) {
   const profile = member.profile && typeof member.profile === "object" && !Array.isArray(member.profile) ? member.profile : null;
   const photoId = profile?.photo_file_id;
+  // Without their own phone, the follow-up call goes to the member's guardian.
+  const contact = memberContact(member);
   return {
-    id: member.id, name: member.name, mobile: member.mobile, shares: member.shares,
+    id: member.id, name: member.name, mobile: contact.mobile, shares: member.shares,
+    contact_via: contact.via ? { name: contact.via.name, relation: contact.via.relation } : null,
     profile: { photo_file_id: typeof photoId === "string" && photoId ? photoId : null }
   };
 }
@@ -94,7 +98,7 @@ export async function projectSnapshot(scope: Scope, now = new Date()) {
   const [members, commitments, dues, reminders, recognitions] = await Promise.all([
     prisma.member.findMany({
       where: { ...scope, status: "active" },
-      select: { id: true, name: true, mobile: true, shares: true, profile: true },
+      select: { id: true, name: true, mobile: true, guardians: true, shares: true, profile: true },
       orderBy: { name: "asc" }
     }),
     prisma.paymentCommitment.findMany({ where: scope, orderBy: { createdAt: "desc" } }),

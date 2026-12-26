@@ -5,6 +5,7 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "../../core/prisma/client.js";
 import { badRequest, conflict } from "../../core/http/api-error.js";
 import { usesFundEngine } from "../../core/projects/project-types.js";
+import { guardiansForSave, memberGuardiansSchema } from "./member-contact.js";
 
 const money = z.number().int().min(0).max(2147483647);
 const calendarDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(value => {
@@ -18,7 +19,9 @@ export const fundImportSchema = z.object({
   rows: z.array(z.object({
     member_id: z.string().trim().min(1).max(100).optional(), advance_amount: money.optional(),
     serial: z.string().trim().max(100), mid: z.string().trim().min(1).max(100),
-    name: z.string().trim().min(2).max(160), mobile: z.string().regex(/^\+[1-9]\d{6,14}$/),
+    // Blank mobile: the member is reached through a guardian and gets no login.
+    name: z.string().trim().min(2).max(160), mobile: z.union([z.literal(""), z.string().regex(/^\+[1-9]\d{6,14}$/)]),
+    guardians: memberGuardiansSchema.optional(),
     email: z.union([z.literal(""), z.string().trim().email().max(254)]), shares: z.number().int().min(0).max(2147483647),
     previous_due_amount: money, current_installment_amount: money, total_due_amount: money,
     previous_paid_amount: money, total_paid_amount: money, comment: z.string().max(2000),
@@ -29,7 +32,8 @@ export const fundImportSchema = z.object({
 export type FundImportInput = z.infer<typeof fundImportSchema>;
 export interface FundImportContext { tenantId: string; projectId: string; userId: string }
 type Db = Prisma.TransactionClient;
-const mobileKey = (value: string) => {
+const mobileKey = (value: string | null | undefined) => {
+  if (!value) return "";
   const clean = value.trim().replace(/[\s().-]/g, "");
   if (/^01\d{9}$/.test(clean)) return `+88${clean}`;
   if (/^1\d{9}$/.test(clean)) return `+880${clean}`;
@@ -48,8 +52,8 @@ export function validateFundRows(input: FundImportInput) {
     if (mids.has(mid)) throw badRequest(`Row ${i + 1}: MID must be unique. Repeated mobiles are allowed with different MIDs.`);
     mids.add(mid);
     const email = row.email.toLowerCase();
-    if (email && emails.has(row.mobile) && emails.get(row.mobile) !== email) throw badRequest(`Row ${i + 1}: share rows using the same mobile must use the same email or leave it blank.`);
-    if (email) emails.set(row.mobile, email);
+    if (row.mobile && email && emails.has(row.mobile) && emails.get(row.mobile) !== email) throw badRequest(`Row ${i + 1}: share rows using the same mobile must use the same email or leave it blank.`);
+    if (row.mobile && email) emails.set(row.mobile, email);
     const currentPaid = row.previous_due_amount + row.current_installment_amount - row.total_due_amount;
     if (currentPaid < 0 || currentPaid > row.current_installment_amount) throw badRequest(`Row ${i + 1}: total due does not reconcile with previous due and the current installment.`);
     if (row.total_paid_amount !== row.previous_paid_amount + currentPaid) throw badRequest(`Row ${i + 1}: cumulative paid does not reconcile with previous paid.`);
@@ -80,7 +84,7 @@ async function plan(db: Db, context: FundImportContext, input: FundImportInput) 
       if (members.some(item => item.id !== member!.id && item.mid?.toLowerCase() === row.mid.toLowerCase())) throw conflict("This MID belongs to another saved member.");
     } else {
       member = members.find(item => !used.has(item.id) && item.mid === row.mid)
-        ?? members.find(item => !used.has(item.id) && !item.mid && mobileKey(item.mobile) === mobileKey(row.mobile) && item.status === "active");
+        ?? (row.mobile ? members.find(item => !used.has(item.id) && !item.mid && mobileKey(item.mobile) === mobileKey(row.mobile) && item.status === "active") : undefined);
     }
     if (member) used.add(member.id);
     return member ?? null;
@@ -128,22 +132,23 @@ export async function commitFundImport(context: FundImportContext, input: FundIm
       const ids: string[] = [];
       for (const [index, row] of input.rows.entries()) {
         const existing = prepared.matches[index];
-        let userId = existing?.userId ?? users.get(row.mobile);
-        if (!userId) {
+        let userId = existing?.userId ?? (row.mobile ? users.get(row.mobile) : undefined) ?? null;
+        if (!userId && row.mobile) {
           const email = input.rows.find(item => item.mobile === row.mobile && item.email)?.email || undefined;
           const user = await tenantAccounts(tx).upsert({ where: { tenantId_mobile: { tenantId: context.tenantId, mobile: row.mobile } },
             update: { ...(email ? { email } : {}), isActive: true }, create: { tenantId: context.tenantId, name: row.name, mobile: row.mobile, email } });
           userId = user.id; users.set(row.mobile, user.id);
         }
-        users.set(row.mobile, userId);
+        if (userId && row.mobile) users.set(row.mobile, userId);
         const oldProfile = existing?.profile && typeof existing.profile === "object" && !Array.isArray(existing.profile) ? existing.profile : {};
-        const data = { userId, mid: row.mid, name: row.name, mobile: existing?.mobile ?? row.mobile, email: row.email || null, shares: row.shares, status: "active" as const,
+        const data = { userId, mid: row.mid, name: row.name, mobile: existing?.mobile ?? (row.mobile || null), email: row.email || null, shares: row.shares, status: "active" as const,
+          ...(row.guardians ? { guardians: guardiansForSave(row.guardians) } : {}),
           profile: { ...oldProfile, opening_import: { request_id: input.request_id, as_of_date: input.as_of_date, current_installment_start_date: input.as_of_date, current_installment_due_date: input.current_installment_due_date ?? input.as_of_date, serial: row.serial, comment: row.comment, previous_paid: row.previous_paid_amount, current_paid: row.total_paid_amount - row.previous_paid_amount, total_paid: row.total_paid_amount, advance_amount: row.advance_amount ?? 0 } } };
         const member = existing ? await tx.member.update({ where: { id: existing.id }, data }) : await tx.member.create({ data: { ...data, tenantId: context.tenantId, projectId: context.projectId } });
         ids.push(member.id);
         // One login can own several distinct share/member records. Keep its first
         // link stable; authorization resolves all records owned by that user.
-        await tx.projectMembership.upsert({ where: { projectId_userId_role: { projectId: context.projectId, userId, role: "member" } },
+        if (userId) await tx.projectMembership.upsert({ where: { projectId_userId_role: { projectId: context.projectId, userId, role: "member" } },
           update: { isActive: true }, create: { tenantId: context.tenantId, projectId: context.projectId, userId, role: "member", memberId: member.id } });
         const makeDue = async (scheduleId: string, amount: number, paidAmount: number, date: Date) => {
           if (!amount) return;
@@ -162,7 +167,7 @@ export async function commitFundImport(context: FundImportContext, input: FundIm
             reference: `Opening advance from fund import ${input.request_id}`,
           } });
         }
-        if (row.email && !invited.has(`${row.mobile}:${row.email.toLowerCase()}`)) {
+        if (row.mobile && row.email && !invited.has(`${row.mobile}:${row.email.toLowerCase()}`)) {
           invited.add(`${row.mobile}:${row.email.toLowerCase()}`); invitations.push({ memberId: member.id, name: row.name, mobile: row.mobile, email: row.email });
         }
       }

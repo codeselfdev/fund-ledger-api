@@ -17,7 +17,7 @@ export async function memberBatchPlan(db:Db,a:Auth,rows:MemberRow[]){
  const entries=rows.map((row,index)=>{
   const phone=businessPhoneIdentity(row.mobile);
   if(seen.has(phone))throw conflict(`Row ${index+1}: mobile: This mobile number is repeated in the member list.`);
-  if(members.some(member=>businessPhoneIdentity(member.mobile)===phone))throw conflict(`Row ${index+1}: mobile: This mobile number belongs to an existing member. Review that member instead of creating a duplicate.`);
+  if(members.some(member=>!!member.mobile&&businessPhoneIdentity(member.mobile)===phone))throw conflict(`Row ${index+1}: mobile: This mobile number belongs to an existing member. Review that member instead of creating a duplicate.`);
   seen.add(phone);shares+=row.shares;
   if(!Number.isSafeInteger(shares)||shares>project.totalShares)throw badRequest(`Row ${index+1}: shares: Total member shares exceed the project's limit of ${project.totalShares}.`);
   return{row:index+1,...row,mobile:phone,status:'create'};

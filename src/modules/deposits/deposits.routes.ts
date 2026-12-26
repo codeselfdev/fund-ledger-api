@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { dhakaToday, isCalendarDate } from "../expenses/expense-input.js";
 import { z } from "zod";
 import { DepositStatus, PaymentMethod, Prisma } from "@prisma/client";
 import { asyncHandler } from "../../core/http/async-handler.js";
@@ -72,8 +73,14 @@ const depositBodySchema = z.object({
   method: z.nativeEnum(PaymentMethod),
   proof_file_id: z.string().optional(),
   reference: z.string().optional(),
-  allocate: z.enum(["penalty_first", "principal_first"]).default("penalty_first")
+  allocate: z.enum(["penalty_first", "principal_first"]).default("penalty_first"),
+  /** A payment received before this account's opening balance was set: it is already in that balance. */
+  before_opening_balance: z.boolean().default(false),
+  received_on: z.string().refine(isCalendarDate, "Use a valid YYYY-MM-DD payment date").refine(value => value <= dhakaToday(), "The payment date cannot be in the future").optional()
 }).superRefine((value, ctx) => {
+  if (value.before_opening_balance && !value.received_on) {
+    ctx.addIssue({ code: "custom", path: ["received_on"], message: "Enter the date this payment was received" });
+  }
   if (!value.settle_all_dues && !value.schedule_ids?.length) {
     ctx.addIssue({ code: "custom", path: ["schedule_ids"], message: "Select schedules or request settlement of all member dues" });
   }
@@ -180,6 +187,8 @@ async function finalizeDepositConfirmation(input: {
   auth: { tenantId: string; projectId: string; userId: string };
   depositId: string;
   allocationVersion?: string;
+  /** Already in the account's opening balance: settle the dues and issue the receipt on its real date, move no money. */
+  beforeOpeningBalance?: boolean;
   before: {
     id: string;
     amount: number;
@@ -244,9 +253,11 @@ async function finalizeDepositConfirmation(input: {
     const memberDueScope = { tenantId: input.auth.tenantId, projectId: input.auth.projectId, memberId: input.before.memberId };
     const memberDuesBefore = await tx.due.findMany({ where: memberDueScope });
     const memberDueBefore = memberDuesBefore.reduce((sum, due) => sum + calculateDueBalance(due).total, 0);
+    const pending = await tx.deposit.findUniqueOrThrow({ where: { id: input.depositId } });
+    const historical = !!input.beforeOpeningBalance;
     const claimed = await tx.deposit.updateMany({
       where: { id: input.depositId, tenantId: input.auth.tenantId, projectId: input.auth.projectId, status: input.before.status },
-      data: { status: "confirmed", approverById: input.auth.userId, confirmedAt: new Date() }
+      data: { status: "confirmed", approverById: input.auth.userId, confirmedAt: historical ? pending.createdAt : new Date(), beforeOpeningBalance: historical }
     });
     if (claimed.count !== 1) throw badRequest("Deposit was already reviewed. Refresh the list.");
     const deposit = await tx.deposit.findUniqueOrThrow({ where: { id: input.depositId } });
@@ -259,7 +270,8 @@ async function finalizeDepositConfirmation(input: {
         memberId: input.before.memberId,
         receiptNo,
         amount: input.before.amount,
-        method: deposit.method
+        method: deposit.method,
+        ...(historical ? { issuedAt: deposit.createdAt } : {})
       }
     });
 
@@ -281,12 +293,13 @@ async function finalizeDepositConfirmation(input: {
       });
     }
 
-    const updatedAccount = await tx.account.update({
+    // A payment already counted in the opening balance must not be added to the account again.
+    const updatedAccount = historical ? null : await tx.account.update({
       where: { id: account.id },
       data: { balance: { increment: input.before.amount } }
     });
 
-    const accountTransaction = await tx.accountTransaction.create({
+    const accountTransaction = updatedAccount ? await tx.accountTransaction.create({
       data: {
         tenantId: input.auth.tenantId,
         projectId: input.auth.projectId,
@@ -299,7 +312,7 @@ async function finalizeDepositConfirmation(input: {
         balanceAfter: updatedAccount.balance,
         createdById: input.auth.userId
       }
-    });
+    }) : null;
 
     const resolvedCommitment = await resolveCommitmentsForDeposit(tx, deposit, input.auth.userId);
 
@@ -390,6 +403,10 @@ router.post("/", requireProject, requireRoles("member", "cashier", "accountant",
   const body = req.body as z.infer<typeof depositBodySchema>;
   const administrator = auth.roles.some(role => role === "admin" || role === "owner");
   if (body.finalize && !administrator) throw forbidden("Only an administrator can finalize a submitted deposit.");
+  // Payments from before the opening balance are history an administrator records once; they skip review.
+  const historical = body.before_opening_balance;
+  if (historical && !administrator) throw forbidden("Only an owner or admin can record payments from before the opening balance.");
+  const finalize = body.finalize || historical;
   const approvalRoute = await projectDepositRoute(auth.tenantId, auth.projectId);
   const submittedByAccountant = approvalRoute === "accountant" && auth.roles.includes("accountant");
   if (!(await canSubmitForMember(auth, body.member_id))) {
@@ -445,7 +462,9 @@ router.post("/", requireProject, requireRoles("member", "cashier", "accountant",
         status: approvalRoute === "admin" || submittedByAccountant ? "pending_approver" : "pending_accountant",
         approvalRoute,
         submittedById: auth.userId,
-        accountantById: submittedByAccountant ? auth.userId : undefined
+        accountantById: submittedByAccountant ? auth.userId : undefined,
+        // Midday in Dhaka on the day it was received, so it lists and counts on that day.
+        ...(historical ? { createdAt: new Date(`${body.received_on}T06:00:00Z`) } : {})
       }
     });
 
@@ -461,16 +480,23 @@ router.post("/", requireProject, requireRoles("member", "cashier", "accountant",
 
     // A verified administrator action creates and finalizes in one transaction.
     // If dues change or finalization fails, no pending orphan or balance change survives.
-    const finalized = body.finalize
-      ? await finalizeDepositConfirmation({ auth, depositId: createdDeposit.id, before: createdDeposit }, tx)
+    const finalized = finalize
+      ? await finalizeDepositConfirmation({ auth, depositId: createdDeposit.id, before: createdDeposit, beforeOpeningBalance: historical }, tx)
       : null;
     return { deposit: finalized?.deposit ?? createdDeposit, finalized };
   });
   const { deposit, finalized } = submitted;
+  if (finalized && historical) {
+    // Old payments are recorded quietly: members are not notified again about money they paid long ago.
+    await writeAudit({ tenantId: auth.tenantId, projectId: auth.projectId, actorUserId: auth.userId,
+      action: "deposit.recorded_before_opening_balance", entityType: "deposit", entityId: deposit.id, after: finalized });
+    return created(res, { id: deposit.id, status: deposit.status, before_opening_balance: true, receipt_id: finalized.receipt.id, receipt_no: finalized.receiptNo,
+      member_due_before: finalized.memberDueBefore, member_due_after: finalized.memberDueAfter });
+  }
   if (finalized) {
     await writeAudit({ tenantId: auth.tenantId, projectId: auth.projectId, actorUserId: auth.userId,
       action: "deposit.confirmed", entityType: "deposit", entityId: deposit.id, after: finalized });
-    await writeAccountTransactionAudit({ tenantId: auth.tenantId, projectId: auth.projectId, actorUserId: auth.userId,
+    if (finalized.accountTransaction) await writeAccountTransactionAudit({ tenantId: auth.tenantId, projectId: auth.projectId, actorUserId: auth.userId,
       transaction: finalized.accountTransaction, balanceBefore: finalized.accountBalanceBefore });
     await notifyProjectMembers({ tenantId: auth.tenantId, projectId: auth.projectId, actorUserId: auth.userId,
       memberIds: [body.member_id], type: "deposit.confirmed", title: "Deposit confirmed",
@@ -847,7 +873,7 @@ router.post("/:id/approve", requireProject, requireRoles("accountant", "approver
     after: result
   });
 
-  await writeAccountTransactionAudit({
+  if (result.accountTransaction) await writeAccountTransactionAudit({
     tenantId: auth.tenantId,
     projectId: auth.projectId,
     actorUserId: auth.userId,
@@ -932,7 +958,7 @@ router.post("/:id/confirm", requireProject, requireRoles("approver", "admin"), v
     after: result
   });
 
-  await writeAccountTransactionAudit({
+  if (result.accountTransaction) await writeAccountTransactionAudit({
     tenantId: auth.tenantId,
     projectId: auth.projectId,
     actorUserId: auth.userId,

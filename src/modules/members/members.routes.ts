@@ -1,11 +1,12 @@
 import { tenantAccounts } from "../../core/identity/tenant-accounts.js";
+import { guardiansForSave, memberGuardiansSchema, optionalMemberMobile } from "./member-contact.js";
 import { assertPersonCapacity } from "../../core/subscription/quota.service.js";
 import { Router } from "express";
 import { z } from "zod";
 import multer from "multer";
 import { MemberStatus, Prisma } from "@prisma/client";
 import { asyncHandler } from "../../core/http/async-handler.js";
-import { badRequest, forbidden, notFound, serviceUnavailable } from "../../core/http/api-error.js";
+import { badRequest, conflict, forbidden, notFound, serviceUnavailable } from "../../core/http/api-error.js";
 import { created, ok } from "../../core/http/response.js";
 import { prisma } from "../../core/prisma/client.js";
 import { requireProject, requireRoles } from "../../core/security/auth.middleware.js";
@@ -45,23 +46,37 @@ const importUpload = multer({
 });
 const PREVIOUS_INSTALLMENT_SCHEDULE_NAME = "Previous installment";
 
+/** A member ID such as 12 or 3(ii): the code the organization already uses for this shareholder. */
+const memberMidSchema = z.preprocess((value) => typeof value === "string" && !value.trim() ? null : value, z.string().trim().min(1).max(100).nullable().optional());
+
 const memberBodySchema = z.object({
   name: z.string().min(2),
-  mobile: z.string().min(6),
+  mobile: optionalMemberMobile,
+  mid: memberMidSchema,
   shares: z.number().int().positive(),
   address: z.string().optional(),
   email: z.string().email().optional(),
-  previous_due_amount: z.number().int().min(0).optional()
+  previous_due_amount: z.number().int().min(0).optional(),
+  guardians: memberGuardiansSchema.optional()
 });
 
 const memberUpdateSchema = z.object({
   name: z.string().min(2).optional(),
-  mobile: z.string().min(6).optional(),
+  mobile: optionalMemberMobile,
+  mid: memberMidSchema,
   shares: z.number().int().positive().optional(),
   address: z.string().nullable().optional(),
   email: z.string().email().nullable().optional(),
-  status: z.nativeEnum(MemberStatus).optional()
+  status: z.nativeEnum(MemberStatus).optional(),
+  guardians: memberGuardiansSchema.optional()
 });
+
+/** Throws when another member of this project already uses the member ID. */
+async function assertMidFree(scope: { tenantId: string; projectId: string }, mid: string | null | undefined, exceptId?: string) {
+  if (!mid) return;
+  const taken = await prisma.member.findFirst({ where: { tenantId: scope.tenantId, projectId: scope.projectId, mid: { equals: mid, mode: "insensitive" }, ...(exceptId ? { id: { not: exceptId } } : {}) }, select: { id: true } });
+  if (taken) throw conflict("Another member already uses this member ID");
+}
 
 const memberQuerySchema = z.object({
   status: z.nativeEnum(MemberStatus).optional(),
@@ -267,7 +282,8 @@ router.get("/", requireProject, requireRoles("owner", "staff", "member"), valida
       ...(query.search ? {
         OR: [
           { name: { contains: query.search, mode: "insensitive" } },
-          { mobile: { contains: query.search } }
+          { mobile: { contains: query.search } },
+          { mid: { contains: query.search, mode: "insensitive" } }
         ]
       } : {})
     },
@@ -359,7 +375,7 @@ router.get("/due-overview", requireProject, requireRoles("owner", "staff"), asyn
     member_id: string;
     mid: string | null;
     name: string;
-    mobile: string;
+    mobile: string | null;
     shares: number;
     status: MemberStatus;
     current_schedule_due: number;
@@ -545,7 +561,7 @@ router.post("/import", requireProject, requireRoles("owner", "accountant", "admi
         invitationCandidates.push({
           memberId: member.id,
           name: member.name,
-          mobile: member.mobile,
+          mobile: member.mobile ?? row.mobile,
           email: member.email
         });
       }
@@ -688,13 +704,16 @@ router.post("/:id/invitation/resend", requireProject, requireRoles("owner", "acc
   });
   if (!member) throw notFound("Member not found");
   if (!member.email) throw badRequest("Member email is required to send an invitation");
+  // Sign-in is by mobile: a member reached through a guardian has no login to invite.
+  if (!member.mobile) throw badRequest("Add the member's own mobile number before sending an invitation");
+  const mobile = member.mobile;
 
-  const otp = await issueOtp(member.mobile, member.email);
+  const otp = await issueOtp(mobile, member.email);
   const invitationLink = buildProjectInvitationLink(req, {
     tenantId: auth.tenantId,
     projectId: auth.projectId,
     role: "member",
-    mobile: member.mobile,
+    mobile,
     email: member.email,
     memberId: member.id
   });
@@ -786,16 +805,19 @@ router.get("/:id", requireProject, requireRoles("any"), validateParams(idParamSc
 
 router.post("/", requireProject, requireRoles("owner", "accountant", "admin"), validateBody(memberBodySchema), asyncHandler(async (req, res) => {
   const auth = requireProjectContext(req);
-  const body = req.body as z.infer<typeof memberBodySchema>;
-  await assertPersonCapacity(auth.tenantId, body);
+  const body = memberBodySchema.parse(req.body);
+  const mobile = body.mobile ?? null;
+  await assertPersonCapacity(auth.tenantId, { mobile: mobile ?? undefined, email: body.email });
+  await assertMidFree(auth, body.mid);
   const project = await assertShareCap({ tenantId: auth.tenantId, projectId: auth.projectId, shares: body.shares });
 
   const result = await prisma.$transaction(async (tx) => {
-    const user = await tenantAccounts(tx).upsert({
+    // A member without their own mobile has no login: they are reached through a guardian.
+    const user = mobile ? await tenantAccounts(tx).upsert({
       where: {
         tenantId_mobile: {
           tenantId: auth.tenantId,
-          mobile: body.mobile
+          mobile
         }
       },
       update: {
@@ -805,25 +827,27 @@ router.post("/", requireProject, requireRoles("owner", "accountant", "admin"), v
       create: {
         tenantId: auth.tenantId,
         name: body.name,
-        mobile: body.mobile,
+        mobile,
         email: body.email
       }
-    });
+    }) : null;
 
     const member = await tx.member.create({
       data: {
         tenantId: auth.tenantId,
         projectId: auth.projectId,
-        userId: user.id,
+        userId: user?.id ?? null,
+        mid: body.mid ?? null,
         name: body.name,
-        mobile: body.mobile,
+        mobile,
         email: body.email,
         address: body.address,
-        shares: body.shares
+        shares: body.shares,
+        guardians: guardiansForSave(body.guardians) ?? []
       }
     });
 
-    await tx.projectMembership.upsert({
+    if (user) await tx.projectMembership.upsert({
       where: {
         projectId_userId_role: {
           projectId: auth.projectId,
@@ -869,7 +893,7 @@ router.post("/", requireProject, requireRoles("owner", "accountant", "admin"), v
       previousDueScheduleId = schedule.id;
     }
 
-    const otp = await issueOtp(member.mobile, member.email);
+    const otp = member.mobile ? await issueOtp(member.mobile, member.email) : { emailed: false };
 
     return { user, member, previousDueAmount, previousDueScheduleId, otp };
   });
@@ -884,29 +908,30 @@ router.post("/", requireProject, requireRoles("owner", "accountant", "admin"), v
     after: result
   });
 
-  const memberLink = buildProjectInvitationLink(req, {
+  const login = result.user;
+  const memberLink = login ? buildProjectInvitationLink(req, {
     tenantId: auth.tenantId,
     projectId: auth.projectId,
     role: "member",
-    mobile: result.user.mobile,
-    email: result.user.email,
+    mobile: login.mobile,
+    email: login.email,
     memberId: result.member.id
-  });
-  const appDownloadLink = resolveAppDownloadLink(memberLink);
+  }) : null;
+  const appDownloadLink = memberLink ? resolveAppDownloadLink(memberLink) : null;
   const wording = invitationWording(project.projectType, "member");
   let invitationEmailSent = false;
-  if (result.user.email) {
+  if (login && memberLink && appDownloadLink && login.email) {
     try {
       invitationEmailSent = await sendProjectInvitationEmail({
-        to: result.user.email,
-        inviteeName: result.user.name,
+        to: login.email,
+        inviteeName: login.name,
         projectName: project.name,
         tenantId: auth.tenantId,
         projectId: auth.projectId,
         role: "member",
         ...wording,
-        mobile: result.user.mobile,
-        email: result.user.email,
+        mobile: login.mobile,
+        email: login.email,
         memberId: result.member.id,
         invitationLink: memberLink,
         appDownloadLink,
@@ -922,7 +947,7 @@ router.post("/", requireProject, requireRoles("owner", "accountant", "admin"), v
     previous_due_amount: result.previousDueAmount,
     previous_due_schedule_id: result.previousDueScheduleId,
     otp: {
-      sent: true,
+      sent: !!login,
       emailed: result.otp.emailed
     },
     memberLink,
@@ -931,7 +956,7 @@ router.post("/", requireProject, requireRoles("owner", "accountant", "admin"), v
     app_download_link: appDownloadLink,
     invitationEmail: {
       sent: invitationEmailSent,
-      to: result.user.email
+      to: login?.email ?? null
     },
     signInOptions: PROJECT_SIGN_IN_OPTIONS,
     onboardingSummary: buildProjectInvitationSummary({
@@ -1222,11 +1247,12 @@ router.post("/:id/transfer", requireProject, requireRoles("owner", "admin"), val
 router.patch("/:id", requireProject, requireRoles("owner", "accountant", "admin"), validateParams(idParamSchema), validateBody(memberUpdateSchema), asyncHandler(async (req, res) => {
   const auth = requireProjectContext(req);
   const { id } = req.params as z.infer<typeof idParamSchema>;
-  const body = req.body as z.infer<typeof memberUpdateSchema>;
+  const body = memberUpdateSchema.parse(req.body);
   const before = await prisma.member.findFirst({
     where: { id, tenantId: auth.tenantId, projectId: auth.projectId }
   });
   if (!before) throw notFound("Member not found");
+  await assertMidFree(auth, body.mid, id);
 
   if (body.status === "inactive" && before.status !== "inactive") {
     if (!auth.roles.includes("owner") && !auth.roles.includes("admin")) {
@@ -1259,27 +1285,31 @@ router.patch("/:id", requireProject, requireRoles("owner", "accountant", "admin"
       data: {
         name: body.name,
         mobile: body.mobile,
+        mid: body.mid,
         shares: body.status === "inactive" ? 0 : body.shares,
         address: body.address,
         email: body.email,
-        status: body.status
+        status: body.status,
+        guardians: guardiansForSave(body.guardians)
       }
     });
 
     let userId = updated.userId;
-    if (!userId && body.status === "active") {
+    // A login is made once the member has their own mobile: on reactivation, or when a mobile is first added.
+    const loginMobile = updated.mobile;
+    if (!userId && loginMobile && updated.status === "active" && (body.status === "active" || !before.mobile)) {
       const user = await tenantAccounts(tx).upsert({
         where: {
           tenantId_mobile: {
             tenantId: auth.tenantId,
-            mobile: updated.mobile
+            mobile: loginMobile
           }
         },
         update: { name: updated.name, email: updated.email },
         create: {
           tenantId: auth.tenantId,
           name: updated.name,
-          mobile: updated.mobile,
+          mobile: loginMobile,
           email: updated.email
         }
       });
@@ -1292,7 +1322,7 @@ router.patch("/:id", requireProject, requireRoles("owner", "accountant", "admin"
         where: { tenantId: auth.tenantId, projectId: auth.projectId, memberId: id, role: "member" },
         data: { isActive: false }
       });
-    } else if (body.status === "active" && userId) {
+    } else if (userId && updated.status === "active" && (body.status === "active" || !before.userId)) {
       await tx.projectMembership.upsert({
         where: {
           projectId_userId_role: {
