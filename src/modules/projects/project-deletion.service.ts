@@ -94,6 +94,17 @@ export async function beginProjectDeletion(a: Scope, projectId: string, input: {
     return publicJob(job);
   },{timeout:30000});
 }
+/**
+ * Deletes every record of a project, then the project itself. The caller holds the project's lock, has set its
+ * write barrier (isActive false, deletionStartedAt) and has already removed its stored files.
+ */
+export async function deleteProjectRows(tx: Db, tenantId: string, projectId: string) {
+  const a={tenantId,userId:'',sessionId:''};
+  await assertNoForeignReferences(tx,a,projectId);
+  for(const m of projectDeletionModels())await table(tx,m.name).deleteMany({where:scoped(a,projectId)});
+  await tx.session.updateMany({where:{tenantId,activeProjectId:projectId},data:{activeProjectId:null}});
+  await tx.project.delete({where:{id:projectId}});
+}
 export const publicJob = (j: { id: string; projectId: string; status: string; objectsDeleted: number; error: string|null; completedAt: Date|null; createdAt: Date }) => ({ id:j.id, project_id:j.projectId, status:j.status, objects_deleted:j.objectsDeleted, error:j.error, completed_at:j.completedAt, created_at:j.createdAt });
 export async function deletionJob(a: Scope, id: string) {
   if(a.impersonation)throw forbidden('Support sessions cannot manage project deletion');
@@ -121,11 +132,7 @@ export async function runProjectDeletion(id: string, dependencies={ purgeObject,
     await prisma.$transaction(async tx=>{
       await tx.$queryRaw`SELECT id FROM project_deletion_jobs WHERE id=${id} FOR UPDATE`;
       if(!await tx.projectDeletionJob.findFirst({where:owned}))throw conflict('Deletion lease changed');
-      const a={tenantId:job.tenantId,userId:job.userId,sessionId:''};
-      await assertNoForeignReferences(tx,a,job.projectId);
-      for(const m of projectDeletionModels())await table(tx,m.name).deleteMany({where:scoped(a,job.projectId)});
-      await tx.session.updateMany({where:{tenantId:job.tenantId,activeProjectId:job.projectId},data:{activeProjectId:null}});
-      await tx.project.delete({where:{id:job.projectId}});
+      await deleteProjectRows(tx,job.tenantId,job.projectId);
       await tx.internalAudit.create({data:{tenantId:job.tenantId,actor:job.userId,action:'project.deletion_completed',metadata:{job_id:id,project_id:job.projectId,project_type:project.projectType}}});
       await tx.projectDeletionJob.update({where:{id},data:{status:'completed',leaseUntil:null,completedAt:new Date(),manifest:[],reason:''}});
     },{timeout:60000});

@@ -7,7 +7,7 @@ import { requireProjectContext } from "../../core/security/auth.context.js";
 import { idParamSchema } from "../../core/validation/common.schemas.js";
 import { validateParams } from "../../core/validation/validate.js";
 import { dhakaToday } from "../expenses/expense-input.js";
-import { LAND_STAGE_STATUSES, landSettings, type LandSettings } from "./land.policy.js";
+import { LAND_STAGE_STATUSES, landSettings, stakeParts, type LandSettings } from "./land.policy.js";
 import { canSeeAllMembers, landOverview, listDistributions, listSales } from "./land.service.js";
 import { buildLandPdf, longDate, taka, type LandPdf, type PdfBlock } from "./land.pdf.js";
 
@@ -141,7 +141,7 @@ router.get("/investors/:id/statement.pdf", validateParams(idParamSchema), asyncH
   const payouts = distributions.flatMap((round) => round.payouts.filter((payout) => payout.member_id === memberId).map((payout) => ({ round, payout })));
   const blocks: PdfBlock[] = [
     { kind: "facts", rows: [
-      ["Shares held", row ? String(row.shares) : "0 (no longer an investor)"], ["Paid on investment calls", taka(row?.paid ?? 0)], ["Paid in advance", taka(row?.advance ?? 0)],
+      ["Stake", row ? `${row.ownership_percent}% (${stakeParts(row.shares)})` : "None (no longer an investor)"], ["Paid on investment calls", taka(row?.paid ?? 0)], ["Paid in advance", taka(row?.advance ?? 0)],
       ...(row?.transferred ? [["From stake transfers", `${row.transferred > 0 ? "+" : "−"}${taka(Math.abs(row.transferred))}`] as [string, string]] : []),
       ["Total invested", taka(row?.contributed ?? 0)], ["Share of payouts", `${row?.contribution_percent ?? 0}%`], ["Still due on calls", taka(row?.outstanding ?? 0)],
       ["Paid back so far", taka(row?.received ?? 0)], ["Projected profit", taka(row?.projected_profit ?? 0)], ["Projected total return", taka(row?.projected_return ?? 0)]
@@ -157,7 +157,7 @@ router.get("/investors/:id/statement.pdf", validateParams(idParamSchema), asyncH
     ] : []),
     ...(transfers.length ? [
       { kind: "heading", text: "Stake transfers" } as PdfBlock,
-      { kind: "table", columns: ["Date", "From", "To", "Shares", "Investment"], widths: [2, 3, 3, 1.2, 2], right: [3, 4],
+      { kind: "table", columns: ["Date", "From", "To", "Stake parts", "Investment"], widths: [2, 3, 3, 1.2, 2], right: [3, 4],
         rows: transfers.map((t) => [t.transferredOn ? longDate(t.transferredOn) : "—", t.seller.name, t.buyer?.name ?? "—", String(t.shares), taka(t.investedAmount ?? 0)]) } as PdfBlock
     ] : []),
     { kind: "note", text: `Projected figures are estimates: expected sale money and other income, less every cost, shared by amount invested. Project position on ${longDate(dhakaToday())}: ${taka(overview.profit.invested)} invested by all investors, projected profit ${taka(overview.profit.projected_profit)} (${overview.profit.projected_roi_percent}%).` }

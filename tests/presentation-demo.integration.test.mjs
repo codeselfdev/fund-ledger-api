@@ -23,17 +23,18 @@ test('every project builds and balances on awkward days, with nothing dated in t
   }
 });
 
-test('member-funded projects show 36 members (10 investors on land), six installments and every payment state, each with an attachment', () => {
+test('member-funded projects show 36 members (6 investors on land), six installments and every payment state, each with an attachment', () => {
   for (const spec of PROJECTS.filter(p => p.memberPortal)) {
-    const land = spec.type === 'land_development', size = land ? 10 : 36;
+    const land = spec.type === 'land_development', size = land ? 6 : 36;
     const { ctx } = buildProject(spec, 'tenant', 'project', team, new Date('2026-12-24T12:00:00Z')), members = ctx.rows.list('member'), deposits = ctx.rows.list('deposit'), dues = ctx.rows.list('due');
     assert.equal(members.length, size, spec.type); assert.equal(new Set(members.map(m => m.mobile)).size, size);
     assert.ok(members.every(m => /^\+88010\d{8}$/.test(m.mobile)), 'numbers use an unassigned operator prefix');
     assert.equal(ctx.rows.list('schedule').length, 6); assert.equal(dues.length, size * 6);
     assert.ok(deposits.every(d => ctx.rows.list('upload').some(u => u.id === d.proofFileId)));
-    assert.deepEqual([...new Set(deposits.map(d => d.status))].sort(), ['confirmed', 'pending_accountant', 'pending_approver', 'rejected']);
+    // The small land group shows approval and a bounced cheque; the accountant's first check is shown in the 36-member projects.
+    assert.deepEqual([...new Set(deposits.map(d => d.status))].sort(), land ? ['confirmed', 'pending_approver', 'rejected'] : ['confirmed', 'pending_accountant', 'pending_approver', 'rejected']);
     assert.deepEqual([...new Set(dues.map(d => d.status))].sort(), ['overdue', 'paid', 'partial', 'upcoming']);
-    assert.equal(deposits.filter(d => d.allocate === 'advance').length, land ? 2 : 5);
+    assert.equal(deposits.filter(d => d.allocate === 'advance').length, land ? 1 : 5);
     if (land) assert.ok(members.some(m => m.userId === team.people.demoMember), 'the demo member login is one of the investors');
   }
 });
@@ -86,11 +87,59 @@ test('apply writes once, a rerun changes nothing and other organizations are unt
   } finally { await prisma.$disconnect(); }
 });
 
+test('--reset needs --only and empties only the demo projects it filled, then fills them again', { skip: !url }, async () => {
+  assert.throws(() => parseArgs(['--owner-email=a@b.co', '--member-email=c@b.co', '--reset']), /name them with --only/);
+  assert.equal(parseArgs(['--owner-email=a@b.co', '--member-email=c@b.co', '--only=land_development', '--reset']).reset, true);
+  const { prisma } = await import('../dist/core/prisma/client.js');
+  try {
+    const options = parseArgs(['--owner-email=owner@example.com', '--member-email=member@example.com', '--investor-email=investor@example.com', '--apply']);
+    await run(options, () => {});
+    const tenant = await prisma.tenant.findUnique({ where: { slug: 'fund-nesta-presentation' } });
+    const byType = async type => prisma.project.findFirst({ where: { tenantId: tenant.id, projectType: type, isActive: true, name: { not: 'Meghna Green Shareholders' } } });
+    const oldLand = await byType('land_development'), fund = await byType('fund_shares');
+    const oldShare = await prisma.project.findFirst({ where: { tenantId: tenant.id, name: 'Meghna Green Shareholders' } });
+    const fundCounts = () => Promise.all(['member', 'deposit', 'upload', 'activity'].map(m => prisma[m].count({ where: { projectId: fund.id } })));
+    const fundBefore = await fundCounts(), oldKeys = (await prisma.upload.findMany({ where: { projectId: oldLand.id }, select: { storageKey: true } })).map(u => u.storageKey);
+    // A land project someone added to the demo organization by hand is never touched.
+    const handMade = await prisma.project.create({ data: { tenantId: tenant.id, name: 'Hand made land', projectType: 'land_development', totalShares: 1 } });
+    const lines = [];
+    await run({ ...options, apply: false, only: ['land_development'], reset: true }, line => lines.push(line));
+    assert.ok(lines.some(line => /Will reset Meghna Green Land and Meghna Green Shareholders/.test(line)), lines.join('\n'));
+    assert.ok(await prisma.project.findUnique({ where: { id: oldLand.id } }), 'a dry run changes nothing');
+    await run({ ...options, only: ['land_development'], reset: true }, () => {});
+    assert.equal(await prisma.project.findUnique({ where: { id: oldLand.id } }), null);
+    assert.equal(await prisma.project.findUnique({ where: { id: oldShare.id } }), null);
+    assert.ok(await prisma.project.findUnique({ where: { id: handMade.id } }));
+    const land = await prisma.project.findFirst({ where: { tenantId: tenant.id, projectType: 'land_development', isActive: true, id: { not: handMade.id } } });
+    const { existsSync } = await import('node:fs'), { resolve } = await import('node:path');
+    const root = resolve(process.cwd(), process.env.UPLOAD_LOCAL_DIR ?? 'storage/uploads');
+    assert.ok(oldKeys.length && oldKeys.every(key => !existsSync(resolve(root, key))), 'the old files are gone');
+    assert.ok((await prisma.upload.findMany({ where: { projectId: land.id }, select: { storageKey: true } })).every(u => existsSync(resolve(root, u.storageKey))), 'the new files are stored');
+    const share = await prisma.project.findFirst({ where: { tenantId: tenant.id, name: 'Meghna Green Shareholders', isActive: true } });
+    assert.ok(land && share && land.id !== oldLand.id);
+    assert.equal(land.landSettings.share_project_id, share.id);
+    assert.equal(await prisma.member.count({ where: { projectId: land.id } }), 6);
+    assert.ok(await prisma.member.count({ where: { projectId: share.id } }) >= 12);
+    const investor = await prisma.member.findFirst({ where: { projectId: land.id, name: 'Farzana Haque' } });
+    assert.ok(investor.userId, 'the investor login is linked again');
+    assert.deepEqual(await fundCounts(), fundBefore, 'other demo projects are untouched');
+    // A second reset works from the new projects.
+    await run({ ...options, only: ['land_development'], reset: true }, () => {});
+    assert.equal(await prisma.project.count({ where: { tenantId: tenant.id, name: 'Meghna Green Shareholders' } }), 1);
+  } finally { await prisma.$disconnect(); }
+});
+
 test('the land demo covers the whole journey: investors, costs, categories, buyers in the share project and a profit round', () => {
   const spec = PROJECTS.find(p => p.type === 'land_development');
   const { ctx, project } = buildProject(spec, 'tenant', 'land', team, new Date('2026-12-24T12:00:00Z'), { shareProjectId: 'share' });
   const rows = ctx.rows, investors = rows.list('member').filter(m => m.projectId === 'land'), buyers = rows.list('member').filter(m => m.projectId === 'share');
-  assert.equal(investors.length, 10);
+  // Far fewer investors than shareholders, as in a real land project.
+  assert.equal(investors.length, 6);
+  assert.ok(buyers.length >= 2 * investors.length, `${buyers.length} shareholders for ${investors.length} investors`);
+  assert.equal(project.totalShares, investors.reduce((n, m) => n + m.shares, 0), 'the land project counts stake parts, not buyers\' shares');
+  // Investors pay investment calls; shareholders pay a down payment and installments, so the two never share a name.
+  assert.ok(rows.list('schedule').every(s => s.name.startsWith('Investment call ')));
+  assert.ok(rows.list('landSaleInstallment').every(i => /^(Down payment|Installment \d+|Full price)$/.test(i.label)), 'buyers keep payment-plan names');
   const taken = rows.list('landShareSale').filter(s => (s.status ?? 'active') === 'active');
   assert.equal(buyers.length, taken.length);
   assert.ok(taken.every(sale => buyers.some(b => b.id === sale.fundMemberId && b.shares === sale.shares)));
@@ -100,7 +149,7 @@ test('the land demo covers the whole journey: investors, costs, categories, buye
   assert.equal(project.landSettings.share_project_id, 'share');
   assert.equal(rows.list('landShareCategory').length, 4);
   const payouts = rows.list('landProfitPayout'), round = rows.list('landProfitDistribution')[0];
-  assert.equal(payouts.length, 10);
+  assert.equal(payouts.length, investors.length);
   assert.equal(payouts.reduce((n, p) => n + p.amount, 0), round.totalAmount);
   assert.ok(payouts.every(p => rows.list('accountTransaction').some(t => t.id === p.transactionId && t.direction === 'money_out' && t.amount === p.amount)));
   const landPaid = rows.list('landLink').filter(l => l.purpose === 'land_price').reduce((n, l) => n + rows.list('expense').find(e => e.id === l.entryId).amount, 0);

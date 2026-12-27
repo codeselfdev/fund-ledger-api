@@ -2,10 +2,14 @@
  * Trusted operator CLI: create the presentation demo organization with realistic data in every project type.
  * Dry run by default; pass --apply to write. Run on the backend host.
  *
- *   npm run demo:seed -- --owner-email=you@example.com --member-email=you+member@example.com [--investor-email=you+investor@example.com] [--only=fund_shares,construction] [--apply]
+ *   npm run demo:seed -- --owner-email=you@example.com --member-email=you+member@example.com [--investor-email=you+investor@example.com] [--only=fund_shares,construction] [--reset] [--apply]
  *
  * --investor-email adds a login for one land investor (Farzana Haque) that opens only the land project.
  * It can be added later to an organization that already exists.
+ *
+ * --reset, with --only, empties the chosen demo projects (records and stored files) and fills them again with the
+ * current demo data. For the land project its shareholders' project goes too. Only projects this command filled are
+ * touched; a project someone added to the demo organization by hand is left alone.
  *
  * Only ever writes inside its own organization (slug below); no other organization is read or changed.
  * Each project is written in one transaction and marked, so a rerun finishes what is missing and never
@@ -17,8 +21,9 @@ import { z } from "zod";
 import { env } from "../config/env.js";
 import { prisma } from "../core/prisma/client.js";
 import { withDefaultMemberDocumentTitles } from "../core/projects/member-document-titles.js";
+import { deleteProjectRows } from "../modules/projects/project-deletion.service.js";
 import { landDevelopmentEnabled } from "../core/projects/project-types.js";
-import { getStorageMode, storeObject } from "../core/storage/object-storage.service.js";
+import { getStorageMode, projectObjectKeys, purgeObject, storeObject } from "../core/storage/object-storage.service.js";
 import { saveSubscription } from "../core/subscription/subscription.repository.js";
 import { enabled as instituteEnabled } from "../modules/institute/institute.policy.js";
 import { accounting, billing, institute, payroll, type DocumentCounter } from "./presentation-demo/business-projects.js";
@@ -45,10 +50,10 @@ export const PROJECTS: Spec[] = [
 ];
 const TEACHERS = ["Rowshan Ara", "Delwar Hossain", "Mahmuda Khatun", "Shariful Islam", "Sabina Yasmin"];
 
-const usage = "Usage: npm run demo:seed -- --owner-email=you@example.com --member-email=you+member@example.com [--investor-email=you+investor@example.com] [--only=type,type] [--apply]";
+const usage = "Usage: npm run demo:seed -- --owner-email=you@example.com --member-email=you+member@example.com [--investor-email=you+investor@example.com] [--only=type,type] [--reset] [--apply]";
 export function parseArgs(args: string[]) {
   const option = (name: string) => args.find(arg => arg.startsWith(`--${name}=`))?.slice(name.length + 3).trim();
-  const unknown = args.filter(arg => !/^--(apply|owner-email=.+|member-email=.+|investor-email=.+|only=.+)$/.test(arg));
+  const unknown = args.filter(arg => !/^--(apply|reset|owner-email=.+|member-email=.+|investor-email=.+|only=.+)$/.test(arg));
   if (unknown.length) throw new Error(`Unknown option: ${unknown.join(" ")}\n${usage}`);
   const email = z.string().email(), owner = email.safeParse(option("owner-email")?.toLowerCase()), member = email.safeParse(option("member-email")?.toLowerCase());
   if (!owner.success || !member.success) throw new Error(`Give two email addresses that can receive a login code.\n${usage}`);
@@ -59,7 +64,9 @@ export function parseArgs(args: string[]) {
   const only = option("only")?.split(",").map(v => v.trim()), known = PROJECTS.map(p => p.type as string);
   const wrong = only?.filter(type => !known.includes(type)) ?? [];
   if (wrong.length) throw new Error(`Unknown project type: ${wrong.join(", ")}. Choose from ${known.join(", ")}.`);
-  return { apply: args.includes("--apply"), ownerEmail: owner.data, memberEmail: member.data, investorEmail: investor?.data, only };
+  const reset = args.includes("--reset");
+  if (reset && !only?.length) throw new Error(`--reset empties projects, so name them with --only, for example --only=land_development.\n${usage}`);
+  return { apply: args.includes("--apply"), reset, ownerEmail: owner.data, memberEmail: member.data, investorEmail: investor?.data, only };
 }
 type Options = ReturnType<typeof parseArgs>;
 
@@ -109,9 +116,10 @@ async function createTenant(options: Options, now: Date) {
   }, { isolationLevel: "Serializable", timeout: 30_000 });
 }
 
-async function ensureProject(tenantId: string, spec: Spec, team: Team) {
+/** After a reset only a project of the demo's own name is reused, so a project added by hand is never filled. */
+async function ensureProject(tenantId: string, spec: Spec, team: Team, afterReset = false) {
   return prisma.$transaction(async tx => {
-    const existing = await tx.project.findFirst({ where: { tenantId, projectType: spec.type, isActive: true } });
+    const existing = await tx.project.findFirst({ where: { tenantId, projectType: spec.type, isActive: true, ...(afterReset ? { name: spec.name } : {}) } });
     if (existing) return existing.id;
     const project = await tx.project.create({ data: { tenantId, name: spec.name, projectType: spec.type, totalShares: 1, address: spec.address } }), scope = { tenantId, projectId: project.id };
     for (const [role, userId] of [["owner", team.people.owner], ["accountant", team.people.accountant], ["approver", team.people.approver]] as const) await tx.projectMembership.create({ data: { ...scope, role, userId } });
@@ -166,6 +174,37 @@ async function linkInvestorLogin(tenantId: string, projectId: string, userId: st
   }, { timeout: 30_000 });
 }
 
+/**
+ * The projects this command filled for one type, oldest first; for the land project its shareholders' project
+ * follows it (the land project's sales point at the share project's members, so the land project goes first).
+ * A project still locked by an earlier reset that stopped part way is included, so a rerun finishes it.
+ */
+async function resetTargets(tenantId: string, type: ProjectType) {
+  const marked = async (action: DemoAction) => (await prisma.activity.findMany({ where: { tenantId, action }, select: { projectId: true } })).flatMap(row => row.projectId ? [row.projectId] : []);
+  const find = (ids: string[], where: Prisma.ProjectWhereInput = {}) => prisma.project.findMany({ where: { tenantId, id: { in: ids }, ...where }, select: { id: true, name: true }, orderBy: { createdAt: "asc" } });
+  const projects = await find(await marked(DemoAction.ProjectSeeded), { projectType: type });
+  return type === "land_development" ? [...projects, ...await find(await marked(DemoAction.ShareProjectCreated))] : projects;
+}
+
+/** Empties one demo project the way project deletion does: lock it, remove its stored files, then its records and the project. */
+async function resetProject(tenantId: string, projectId: string) {
+  await prisma.$transaction(async tx => {
+    // Waits for file uploads in flight; afterwards no upload or change can reach the project.
+    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${projectId}, 0))::text`;
+    const other = await tx.project.findFirst({ where: { tenantId, id: { not: projectId }, isActive: true, deletionStartedAt: null }, orderBy: { createdAt: "asc" } });
+    if (other) await tx.onboardingProgress.updateMany({ where: { tenantId, projectId }, data: { projectId: other.id } });
+    await tx.project.update({ where: { id: projectId }, data: { isActive: false, deletionStartedAt: new Date() } });
+  }, { timeout: 30_000 });
+  const removed = new Set<string>();
+  for (let keys = await projectObjectKeys(tenantId, projectId, 100); keys.length; keys = await projectObjectKeys(tenantId, projectId, 100)) {
+    if (keys.every(key => removed.has(key))) throw new Error("Stored files did not go away; the project stays locked. Run the reset again.");
+    for (let i = 0; i < keys.length; i += 5) await Promise.all(keys.slice(i, i + 5).map(key => purgeObject(key)));
+    for (const key of keys) removed.add(key);
+  }
+  await prisma.$transaction(tx => deleteProjectRows(tx, tenantId, projectId), { timeout: 120_000, maxWait: 15_000 });
+  return removed.size;
+}
+
 export function buildProject(spec: Spec, tenantId: string, projectId: string, team: Team, now: Date, links: DemoContext["links"] = {}) {
   const ctx = new DemoContext(tenantId, projectId, team.people, dhakaToday(now), now), counter: DocumentCounter = { prefix: DEMO_TENANT.documentPrefix, next: new Map() };
   ctx.links = links;
@@ -208,19 +247,32 @@ export async function run(options: Options, log: (line: string) => void = consol
   if (!tenant && options.apply) { await createTenant(options, now); tenant = await findDemoTenant(); }
   if (tenant && options.apply && options.investorEmail && !tenant.investorEmail) { await createInvestorLogin(tenant.id, options.investorEmail, tenant.team); tenant = await findDemoTenant(); }
   log(tenant ? `Organization "${DEMO_TENANT.name}" (${DEMO_TENANT.slug})` : `Will create organization "${DEMO_TENANT.name}" (${DEMO_TENANT.slug})`);
+  if (options.reset && tenant) {
+    for (const spec of chosen) {
+      const targets = await resetTargets(tenant.id, spec.type);
+      if (!targets.length) { log(`  ${spec.name} [${spec.type}] has no demo data to reset`); continue; }
+      const names = targets.map(t => t.name).join(" and ");
+      if (!options.apply) { log(`  Will reset ${names}: its records and files are removed, then it is filled again`); continue; }
+      for (const target of targets) log(`  ${target.name} emptied: ${await resetProject(tenant.id, target.id)} stored files removed`);
+    }
+    if (options.apply) tenant = await findDemoTenant();
+  }
   const team: Team = tenant?.team ?? { people: { owner: "owner", accountant: "accountant", approver: "approver", demoMember: "member", ...(options.investorEmail ? { demoInvestor: "investor" } : {}) }, teachers: TEACHERS.map((name, i) => ({ id: `teacher${i}`, name })) };
   if (!options.apply && options.investorEmail && !tenant?.investorEmail) log(`Will add the investor login ${options.investorEmail} (${ROSTER[LAND_DEMO_INVESTOR_LOGIN]!.name}, land project only)`);
   for (const spec of chosen) {
     const existing = tenant?.projects.find(p => p.type === spec.type);
-    if (existing?.seeded) { log(`  ${spec.name} [${spec.type}] already filled, left as it is`); continue; }
+    // A dry run with --reset previews the fresh data, since the reset would empty the project first.
+    if (existing?.seeded && !(options.reset && !options.apply)) { log(`  ${spec.name} [${spec.type}] already filled, left as it is`); continue; }
     if (!spec.available()) { log(`  ${spec.name} [${spec.type}] skipped: this type is switched off on this server`); continue; }
-    if (options.apply && tenant) log(`  ${spec.name} [${spec.type}] created: ${await seedProject(spec, tenant.id, await ensureProject(tenant.id, spec, team), team, now)}`);
+    if (options.apply && tenant) log(`  ${spec.name} [${spec.type}] ${options.reset ? "filled again" : "created"}: ${await seedProject(spec, tenant.id, await ensureProject(tenant.id, spec, team, options.reset), team, now)}`);
     else log(`  ${spec.name} [${spec.type}] would get: ${summary(buildProject(spec, "preview", "preview-project", team, now, spec.type === "land_development" ? { shareProjectId: "preview-share-project" } : {}).ctx)}`);
   }
   // Linked after the land project exists, whether it was filled now or earlier.
   const investorEmail = tenant?.investorEmail;
   if (options.apply && tenant && team.people.demoInvestor) {
-    const land = await prisma.project.findFirst({ where: { tenantId: tenant.id, projectType: "land_development", isActive: true }, select: { id: true } });
+    // The land project this command filled, never one added by hand.
+    const filled = (await prisma.activity.findMany({ where: { tenantId: tenant.id, action: DemoAction.ProjectSeeded }, select: { projectId: true } })).flatMap(row => row.projectId ? [row.projectId] : []);
+    const land = await prisma.project.findFirst({ where: { tenantId: tenant.id, projectType: "land_development", isActive: true, id: { in: filled } }, select: { id: true } });
     log(land ? `  ${await linkInvestorLogin(tenant.id, land.id, team.people.demoInvestor)}` : "  investor login waits for the land project: add --only=land_development");
   }
   log(options.apply ? `Done. Sign in with an email code: admin ${options.ownerEmail}, member ${options.memberEmail}${investorEmail ? `, investor ${investorEmail}` : ""}` : "Preview only, nothing was written. Add --apply to create it.");

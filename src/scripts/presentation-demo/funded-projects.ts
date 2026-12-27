@@ -144,8 +144,11 @@ export const LAND_DEMO_DISTRIBUTION = 1_000_000;
 /** The fund project share buyers join; it then runs the building from its own portal. */
 export const LAND_SHARE_PROJECT = { name: "Meghna Green Shareholders", address: "Sonargaon, Narayanganj (demo)", totalShares: LAND_DEMO_CATEGORIES.reduce((n, row) => n + row[2], 0) };
 
-/** Roster positions of the land project's investors. A small group buys land together, so the demo keeps ten. */
-export const LAND_DEMO_INVESTORS = [0, 2, 5, 15, 16, 26, 28, 31, 34, 35] as const;
+/**
+ * Roster positions of the land project's investors. A small group buys the land and then sells shares to many more
+ * buyers, so the demo keeps six investors against about fifteen shareholders.
+ */
+export const LAND_DEMO_INVESTORS = [0, 2, 5, 15, 28, 31] as const;
 /** Roster position of the separate investor login: Farzana Haque, a land investor only (the member login is position 0). */
 export const LAND_DEMO_INVESTOR_LOGIN = 2;
 /** The demo's lottery seed, so the shop units land the same way on every run. */
@@ -166,11 +169,12 @@ export function landDevelopment(ctx: DemoContext) {
   const { rows, scope, people, today } = ctx;
   const bank = ctx.account("Meghna Green Land Account", "bank", true).id, cash = ctx.account("Cash in hand", "cash").id;
   const { dueDates, schedules, members: investors, dues } = buildMemberLedger(ctx, {
-    // Ten investors carry the whole land price, so each share is called for more than in the 36-member projects.
-    unit: 200_000, bankId: bank, cashId: cash, walletLimit: 50_000, payee: "Meghna Green Land Account",
-    // Ten investors that still cover every payment state: on time, late, advance, awaiting approval, bounced and overdue.
+    // Six investors carry the whole land price, so each stake part is called for far more than a share in the 36-member projects.
+    unit: 300_000, bankId: bank, cashId: cash, walletLimit: 50_000, payee: "Meghna Green Land Account",
+    // Six investors that still show on time, late, in two parts, advance, awaiting approval, a bounced cheque and overdue.
     memberIndexes: LAND_DEMO_INVESTORS,
-    installments: ["1st call · Land booking", "2nd call · Boundary and survey", "3rd call · Land price and concept plan", "4th call · Design and drawings", "5th call · Registration and legal", "6th call · Balance to land seller"],
+    // Investors put money in by investment calls; shareholders pay by their own payment plan (down payment, then installments).
+    installments: ["Investment call 1 · Land booking", "Investment call 2 · Boundary and survey", "Investment call 3 · Land price and concept plan", "Investment call 4 · Design and drawings", "Investment call 5 · Registration and legal", "Investment call 6 · Balance to land seller"],
   });
   const after = (i: number, days: number) => addDays(dueDates[i]!, days);
   // The same expense categories a new land project gets from the API.
@@ -211,7 +215,11 @@ export function landDevelopment(ctx: DemoContext) {
     ["Shamsul Alam Traders", 0, 3, 26, 30, 3, [600_000, 400_000]], ["Nadia Rahman", 0, 1, 22, 30, 3, [450_000]], ["Green Valley Mart", 0, 2, 18, 30, 3, [300_000]],
     ["Omar Faruk", 0, 1, 14, 30, 3, [200_000, 100_000]], ["Rupali Fashion House", 0, 2, 10, 30, 3, []],
     ["Farhana Kabir", 1, 1, 40, 30, 6, [300_000]], ["Mahbub Hasan", 2, 1, 20, 30, 6, [350_000]], ["Sultana Pervin", 3, 1, 3, 30, 4, [600_000]],
+    ["Tasnim Ara", 0, 1, 7, 30, 3, [135_000]], ["Riverside Pharmacy (demo)", 0, 1, 4, 30, 3, [135_000]],
+    ["Ahsan Habib", 1, 1, 55, 30, 6, [300_000, 117_000]], ["Nusrat Jahan", 1, 1, 12, 40, 4, [400_000]], ["Rafiq Uddin", 1, 1, 6, 30, 6, [300_000]],
+    ["Selina Khatun", 2, 1, 33, 30, 6, [390_000]],
   ];
+  const soldShares = buyers.reduce((n, buyer) => n + buyer[2], 0);
   buyers.forEach(([buyerName, c, shares, ago, downPercent, count, payments], n) => {
     const category = shareCategories[c]!, sold = addDays(today, -ago), total = shares * category.askingPrice!;
     const sale = rows.add("landShareSale", { ...scope, categoryId: category.id, buyerName, buyerMobile: demoMobile(501 + n), buyerAddress: "Dhaka (demo)", shares, pricePerShare: category.askingPrice!, totalAmount: total, saleDate: date(sold), note: `${category.name} share`, createdById: people.accountant, createdAt: ctx.at(sold) });
@@ -283,9 +291,10 @@ export function landDevelopment(ctx: DemoContext) {
   const askingId = people.demoInvestor ? investors[LAND_DEMO_INVESTOR_LOGIN] : investors[0];
   if (askingId) rows.add("landStakeTransfer", { ...scope, sellerMemberId: askingId.id, shares: 1, price: 1_250_000, note: "Need funds for a family wedding; happy to sell to anyone the group approves", requestedById: people.demoInvestor ?? people.demoMember, createdAt: ctx.at(addDays(today, -1), "10:30") });
   community(ctx, {
-    notices: [["Land registration date", "Registration is planned for next month. Please send your ID copy to the office."], ["Shops and flats are on sale", "Twelve shares are sold across the market floor, flats and the penthouse. Investors can refer buyers to the office."], ["Boundary wall completed", "The first part of the boundary wall is finished."]],
+    notices: [["Land registration date", "Registration is planned for next month. Please send your ID copy to the office."], ["Shops and flats are on sale", `${soldShares} shares are sold to ${buyers.length} buyers across the market floor, flats and the penthouse. Investors can refer buyers to the office.`], ["Boundary wall completed", "The first part of the boundary wall is finished."]],
     events: [["Members' meeting on the concept plan", "Final concept plan, share sale progress and the balance to the seller", "Community hall, Mohammadpur", 9], ["Land visit for new share buyers", "Bus leaves the office at 9 am", "Meghna Green Land, Sonargaon", 5, "09:00"], ["Meeting with the lawyer", "Deed search result and registration steps", "Ain Sheba Chambers (demo)", -16, "15:00"]],
     poll: ["How should we use the ground floor?", "The architect needs our decision this month.", "Market", "Parking", "Community hall"],
   });
-  return { totalShares: 42, landSettings: { land_name: "Meghna Green Land", location: "Sonargaon, Narayanganj (demo)", mouza: "Char Isapur (fictional)", dag_numbers: "000/00", khatian: "000", area: 33, area_unit: "decimal", seller_name: "Abdul Gafur (demo)", agreed_price: 10_000_000, booking_date: after(0, 10), planned_uses: ["market", "residential"], sale_launch_date: addDays(today, -28), ...(shareProjectId ? { share_project_id: shareProjectId } : {}) } };
+  // The project's shares are the investors' stake parts; buyers' shares are counted in the share project.
+  return { totalShares: investors.reduce((n, member) => n + (member?.shares ?? 0), 0), landSettings: { land_name: "Meghna Green Land", location: "Sonargaon, Narayanganj (demo)", mouza: "Char Isapur (fictional)", dag_numbers: "000/00", khatian: "000", area: 33, area_unit: "decimal", seller_name: "Abdul Gafur (demo)", agreed_price: 10_000_000, booking_date: after(0, 10), planned_uses: ["market", "residential"], sale_launch_date: addDays(today, -28), ...(shareProjectId ? { share_project_id: shareProjectId } : {}) } };
 }

@@ -367,6 +367,14 @@ export function landSummary(t: LandTotals) {
 
 /** Each member's place in the group: agreed shares and what they have actually paid in. */
 /** transferred: investment received (+) or handed over (−) in completed stake transfers. */
+/**
+ * An investor's holding is a stake: their stake parts out of every active investor's parts. "Shares" are only
+ * what buyers buy from the finished project.
+ */
+export function stakeParts(parts: number) {
+  return `${parts} stake ${parts === 1 ? "part" : "parts"}`;
+}
+
 export function memberPositions(members: ReadonlyArray<{ id: string; name: string; shares: number; called: number; paid: number; advance: number; transferred?: number }>) {
   const contributed = (member: (typeof members)[number]) => Math.max(0, member.paid + member.advance + (member.transferred ?? 0));
   const totalShares = members.reduce((sum, member) => sum + Math.max(0, member.shares), 0);

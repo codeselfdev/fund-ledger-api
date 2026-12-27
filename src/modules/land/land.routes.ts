@@ -138,7 +138,7 @@ async function callAmounts(scope: { tenantId: string; projectId: string }, body:
     if (rows.some((row) => !nameOf.has(row.memberId))) throw badRequest("Every member in a call must be an active member of this project");
   } else {
     const eligible = body.split_method === "ownership" ? members.filter((member) => member.shares > 0) : members;
-    if (eligible.length === 0) throw badRequest(body.split_method === "ownership" ? "Give members their shares before splitting by ownership" : "Add members before raising a call");
+    if (eligible.length === 0) throw badRequest(body.split_method === "ownership" ? "Give investors their stake parts before splitting by stake" : "Add investors before raising a call");
     rows = splitContribution(body.total_amount!, eligible, body.split_method);
   }
   const total = rows.reduce((sum, row) => sum + row.amount, 0);

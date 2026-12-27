@@ -12,7 +12,7 @@ import { normalizedMobile, tenantAccounts } from "../../core/identity/tenant-acc
 import { assertPersonCapacity } from "../../core/subscription/quota.service.js";
 import { buildProjectInvitationLink, invitationWording, resolveAppDownloadLink, sendProjectInvitationEmail } from "../../core/invitations/project-invitation.service.js";
 import { financialTransaction } from "../accounting/transaction.js";
-import { MAX_MONEY, landSettings } from "./land.policy.js";
+import { MAX_MONEY, landSettings, stakeParts } from "./land.policy.js";
 import { landInvestors } from "./land.service.js";
 import {
   TRANSFER_FEE_SOURCE, TransferBuyerKind, TransferStatus, transferCompleteSchema, transferRejectSchema, transferRequestSchema
@@ -43,7 +43,7 @@ async function listTransfers(scope: Scope) {
 
 router.get("/transfers", asyncHandler(async (req, res) => ok(res, await listTransfers(scopeOf(requireProjectContext(req))))));
 
-/** An investor asks to sell some or all of their shares. Anyone the owner or an admin approves can buy them. */
+/** An investor asks to sell part or all of their stake. Anyone the owner or an admin approves can buy it. */
 router.post("/transfers/request", requireRoles("member"), validateBody(transferRequestSchema), asyncHandler(async (req, res) => {
   const auth = requireProjectContext(req), body = transferRequestSchema.parse(req.body), scope = scopeOf(auth);
   const own = new Set([auth.memberId, ...(auth.memberIds ?? [])].filter(Boolean) as string[]);
@@ -51,12 +51,12 @@ router.post("/transfers/request", requireRoles("member"), validateBody(transferR
   if (!memberId || !own.has(memberId)) throw forbidden("You can only sell your own stake");
   const member = await prisma.member.findFirst({ where: { ...scope, id: memberId, status: "active" } });
   if (!member) throw notFound("Your investor record was not found");
-  if (body.shares > member.shares) throw badRequest(`You hold ${member.shares} ${member.shares === 1 ? "share" : "shares"}`);
+  if (body.shares > member.shares) throw badRequest(`You hold ${stakeParts(member.shares)}`);
   if (await prisma.landStakeTransfer.findFirst({ where: { ...scope, sellerMemberId: member.id, status: TransferStatus.Requested } })) throw conflict("You already have a sale request waiting. Cancel it to ask again.");
   const transfer = await prisma.landStakeTransfer.create({ data: { ...scope, sellerMemberId: member.id, shares: body.shares, price: body.asking_price ?? null, note: body.note ?? null, requestedById: auth.userId } });
   await prisma.activity.create({ data: { ...scope, actorUserId: auth.userId, action: "land.transfer_requested", entityType: "land_stake_transfer", entityId: transfer.id, after: { member_id: member.id, shares: body.shares, asking_price: body.asking_price ?? null } } });
   await landNotify(scope, { type: LandNotice.TransferRequested, roles: ["owner", "admin"], actorUserId: auth.userId, entityType: "land_stake_transfer", entityId: transfer.id, email: true,
-    title: "An investor wants to sell", body: `${member.name} wants to sell ${body.shares} ${body.shares === 1 ? "share" : "shares"}${body.asking_price ? ` for Tk ${body.asking_price.toLocaleString("en-IN")}` : ""}. Find or approve a buyer in Stake transfers.` });
+    title: "An investor wants to sell", body: `${member.name} wants to sell ${stakeParts(body.shares)}${body.asking_price ? ` for Tk ${body.asking_price.toLocaleString("en-IN")}` : ""}. Find or approve a buyer in Stake transfers.` });
   return created(res, (await listTransfers(scope)).find((row) => row.id === transfer.id));
 }));
 
@@ -85,14 +85,14 @@ async function completeTransfer(req: Request, body: CompleteBody, requestId?: st
     if (!sellerId) throw badRequest("Choose the investor who is selling");
     const seller = await tx.member.findFirst({ where: { ...scope, id: sellerId, status: "active" } });
     if (!seller) throw notFound("The selling investor was not found");
-    if (body.shares > seller.shares) throw badRequest(`${seller.name} holds ${seller.shares} ${seller.shares === 1 ? "share" : "shares"}`);
+    if (body.shares > seller.shares) throw badRequest(`${seller.name} holds ${stakeParts(seller.shares)}`);
     const dues = await tx.due.findMany({ where: { ...scope, memberId: seller.id }, select: { amount: true, waivedAmount: true, paidAmount: true } });
     const owed = sum(dues, (row) => Math.max(0, row.amount - row.waivedAmount - row.paidAmount));
     if (owed > 0) throw badRequest(`${seller.name} still owes Tk ${owed.toLocaleString("en-IN")} on investment calls. Settle that before the transfer.`);
     const invested = (await landInvestors(tx, scope)).find((row) => row.id === seller.id)?.invested ?? 0;
     if (body.invested_amount > invested) throw badRequest(`${seller.name} has Tk ${invested.toLocaleString("en-IN")} invested`);
     const sellsAll = body.shares === seller.shares;
-    if (sellsAll && body.invested_amount !== invested) throw badRequest("When all shares go, all of the investment goes with them");
+    if (sellsAll && body.invested_amount !== invested) throw badRequest("When the whole stake goes, all of the investment goes with it");
 
     let buyerId: string, buyerName: string, newBuyer: { userId: string; memberId: string; name: string; mobile: string; email: string | null } | null = null;
     if (body.buyer.kind === TransferBuyerKind.Existing) {
@@ -121,7 +121,7 @@ async function completeTransfer(req: Request, body: CompleteBody, requestId?: st
       buyerId = member.id; buyerName = member.name;
       newBuyer = { userId: user.id, memberId: member.id, name: member.name, mobile, email: body.buyer.email ?? null };
     }
-    // A seller with no shares left stops being an investor; their past payouts stay on record.
+    // A seller with no stake left stops being an investor; their past payouts stay on record.
     await tx.member.update({ where: { id: seller.id }, data: sellsAll ? { status: "inactive" } : { shares: seller.shares - body.shares } });
 
     let feeTransactionId: string | null = null;
@@ -133,7 +133,7 @@ async function completeTransfer(req: Request, body: CompleteBody, requestId?: st
       const fee = await tx.accountTransaction.create({ data: {
         ...scope, accountId: account.id, direction: "money_in", amount: body.fee_amount, referenceType: "income", referenceId: account.id,
         incomeSource: `${TRANSFER_FEE_SOURCE} · ${seller.name} to ${buyerName}`.slice(0, 120),
-        description: `${TRANSFER_FEE_SOURCE}: ${body.shares} ${body.shares === 1 ? "share" : "shares"} from ${seller.name} to ${buyerName}, paid by the ${body.fee_paid_by}`.slice(0, 300),
+        description: `${TRANSFER_FEE_SOURCE}: ${stakeParts(body.shares)} from ${seller.name} to ${buyerName}, paid by the ${body.fee_paid_by}`.slice(0, 300),
         balanceAfter: updated.balance, createdById: auth.userId, occurredOn: day(body.transferred_on)
       } });
       feeTransactionId = fee.id;
@@ -152,7 +152,7 @@ async function completeTransfer(req: Request, body: CompleteBody, requestId?: st
 
   if (result.sellerName) {
     await landNotify(scope, { type: LandNotice.TransferCompleted, memberIds: [result.sellerId, result.buyerId], actorUserId: auth.userId, entityType: "land_stake_transfer", entityId: result.transferId, email: true,
-      title: "Stake transfer completed", body: `${body.shares} ${body.shares === 1 ? "share" : "shares"} and Tk ${body.invested_amount.toLocaleString("en-IN")} of investment moved from ${result.sellerName} to ${result.buyerName}. Profit is now shared by the new amounts.` });
+      title: "Stake transfer completed", body: `${stakeParts(body.shares)} and Tk ${body.invested_amount.toLocaleString("en-IN")} of investment moved from ${result.sellerName} to ${result.buyerName}. Profit is now shared by the new amounts.` });
   }
   if (result.newBuyer?.email) await inviteInvestor(req, result.newBuyer);
   return result.transferId;
@@ -189,7 +189,7 @@ router.post("/transfers/:id/reject", requireRoles("admin"), validateParams(idPar
   const row = (await listTransfers(scope)).find((item) => item.id === req.params.id)!;
   await prisma.activity.create({ data: { ...scope, actorUserId: auth.userId, action: "land.transfer_rejected", entityType: "land_stake_transfer", entityId: row.id, after: { reason: body.reason } } });
   await landNotify(scope, { type: LandNotice.TransferRejected, memberIds: [row.seller.id], actorUserId: auth.userId, entityType: "land_stake_transfer", entityId: row.id, email: true,
-    title: "Sale request declined", body: `Your request to sell ${row.shares} ${row.shares === 1 ? "share" : "shares"} was declined: ${body.reason}` });
+    title: "Sale request declined", body: `Your request to sell ${stakeParts(row.shares)} was declined: ${body.reason}` });
   return ok(res, row);
 }));
 
