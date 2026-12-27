@@ -41,6 +41,25 @@ export function hasAssistant(contact: unknown, channel: AssistantChannel = "ai_c
   const plan = packageId(contact), subscription = evaluateSubscription(contact, now);
   return subscription.has_access && (plan === "free" || plan === "starter" && subscription.status === "active" || hasBusinessAssistant(contact, now));
 }
+/** Why an assistant channel is off for an organization, so the app can say what would turn it on. */
+export enum AssistantBlock {
+  /** The organization's access has ended. */
+  Expired = "expired",
+  /** Starter or Business in a trial: AI credits start when the paid plan is active. */
+  PlanInactive = "plan_inactive",
+  /** Custom plans get AI credits only when they are added for the organization. */
+  CustomCredits = "custom_credits",
+  /** The channel is not part of this plan at all (the WhatsApp bot below Business). */
+  NotIncluded = "not_included",
+}
+export function assistantBlock(contact: unknown, channel: AssistantChannel = "ai_chat", now = new Date()): AssistantBlock | null {
+  if (hasAssistant(contact, channel, now)) return null;
+  const plan = packageId(contact);
+  if (!evaluateSubscription(contact, now).has_access) return AssistantBlock.Expired;
+  if (channel === "ai_chat" && plan === "custom") return AssistantBlock.CustomCredits;
+  if (channel === "whatsapp_bot" && plan !== "business") return AssistantBlock.NotIncluded;
+  return AssistantBlock.PlanInactive;
+}
 export function assistantUpgrade(contact: unknown) {
   return ({ free: "starter", starter: "business", business: "custom", custom: null } as const)[packageId(contact)];
 }

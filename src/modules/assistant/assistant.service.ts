@@ -1,16 +1,17 @@
 import { subscriptionContext } from "../../core/subscription/subscription.repository.js";
+import { packageId } from "../../core/subscription/packages.js";
 import { readObject } from "../../core/storage/object-storage.service.js";
 import { createHash } from "node:crypto";
 import { prisma } from "../../core/prisma/client.js";
 import { ApiError, conflict, forbidden } from "../../core/http/api-error.js";
-import { aiConfigured, botConfigured, CHANNELS, featureLimit, hasAssistant, assistantUpgrade, assistantQuotaMessage, allowancePeriod, type AssistantChannel } from "./assistant.policy.js";
+import { aiConfigured, assistantBlock, botConfigured, CHANNELS, featureLimit, hasAssistant, assistantUpgrade, assistantQuotaMessage, allowancePeriod, type AssistantChannel } from "./assistant.policy.js";
 import { assistantContext } from "./assistant.context.js";
 import { generateAssistantReply } from "./assistant.provider.js";
 export async function assistantStatus(tenantId: string, now = new Date()) {
     const tenant = await prisma.tenant.findUniqueOrThrow({ where: { id: tenantId }, select: { subscription: true,  contact: true } });
     const period = allowancePeriod(subscriptionContext(tenant), now);
     const usage = await prisma.assistantReply.groupBy({ by: ["channel"], where: { tenantId, periodStart: period.start, status: { not: "cancelled" } }, _count: true });
-    return { action_service_enabled: !!process.env.AI_SERVICE_URL, resets_at: period.end.toISOString(), upgrade_plan: assistantUpgrade(subscriptionContext(tenant)), features: Object.fromEntries(CHANNELS.map(channel => [channel, { enabled: hasAssistant(subscriptionContext(tenant), channel, now), configured: !!process.env.AI_SERVICE_URL || (channel === "ai_chat" ? aiConfigured() : botConfigured()), used: usage.find(row => row.channel === channel)?._count ?? 0, limit: featureLimit(channel, subscriptionContext(tenant), now) }])) };
+    return { action_service_enabled: !!process.env.AI_SERVICE_URL, resets_at: period.end.toISOString(), upgrade_plan: assistantUpgrade(subscriptionContext(tenant)), package: packageId(subscriptionContext(tenant)), features: Object.fromEntries(CHANNELS.map(channel => [channel, { enabled: hasAssistant(subscriptionContext(tenant), channel, now), reason: assistantBlock(subscriptionContext(tenant), channel, now), configured: !!process.env.AI_SERVICE_URL || (channel === "ai_chat" ? aiConfigured() : botConfigured()), used: usage.find(row => row.channel === channel)?._count ?? 0, limit: featureLimit(channel, subscriptionContext(tenant), now) }])) };
 }
 export async function reserveReply(input: {
     tenantId: string;

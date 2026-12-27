@@ -2,7 +2,7 @@ import { fixtureTransactionClient, subscriptionRow } from './helpers/normalized-
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 Object.assign(process.env,{DATABASE_URL:'postgresql://test:test@127.0.0.1:1/test',JWT_SECRET:'ai-credit-tests'});
-const {featureLimit,hasAssistant,hasBusinessAssistant,assistantUpgrade}=await import('../dist/modules/assistant/assistant.policy.js');
+const {featureLimit,hasAssistant,hasBusinessAssistant,assistantUpgrade,assistantBlock,AssistantBlock}=await import('../dist/modules/assistant/assistant.policy.js');
 const {assistantImageInfo,MAX_AI_IMAGE_BYTES}=await import('../dist/modules/assistant/image-policy.js');
 const {validateAssistantImage}=await import('../dist/modules/assistant/assistant-upload.js');
 const {prisma}=await import('../dist/core/prisma/client.js');
@@ -17,6 +17,13 @@ test('Free and Starter get fixed credits; WhatsApp remains Business only and exp
  assert.equal(hasAssistant(contact('business','trial')),false);
  assert.equal(hasAssistant({subscription:{package:'free',status:'trial',trial_ends_at:'2000-01-01T00:00:00Z'}}),false);
  assert.equal(hasAssistant(null),false);assert.equal(hasAssistant(contact('custom')),false);
+});
+test('the status says why an assistant channel is off: a trial of a paid plan, a Custom plan without credits, or ended access',()=>{
+ for(const plan of ['free','starter','business'])assert.equal(assistantBlock(contact(plan)),null);
+ assert.equal(assistantBlock(contact('business','trial')),AssistantBlock.PlanInactive);assert.equal(assistantBlock(contact('starter','trial')),AssistantBlock.PlanInactive);
+ assert.equal(assistantBlock(contact('custom')),AssistantBlock.CustomCredits);assert.equal(assistantBlock(contact('custom','trial')),AssistantBlock.CustomCredits);
+ assert.equal(assistantBlock({subscription:{package:'business',status:'active',current_period_end_at:'2000-01-01T00:00:00Z'}}),AssistantBlock.Expired);
+ assert.equal(assistantBlock(contact('starter'),'whatsapp_bot'),AssistantBlock.NotIncluded);assert.equal(assistantBlock(contact('business','trial'),'whatsapp_bot'),AssistantBlock.PlanInactive);
 });
 test('organization credit reservation serializes the final slot across projects, charges failures and permits safe replay',async()=>{
  let plan='free',rows=[],queue=Promise.resolve();
