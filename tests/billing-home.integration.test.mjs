@@ -12,7 +12,9 @@ test('billing reference fixture and complaint lifecycle reconcile in PostgreSQL'
  const {PROJECT_NAME}=createRequire(import.meta.url)(process.env.BILLING_MOBILE_ROOT+'/scripts/billing-demo-data.cjs');
  const {default:express}=await import('express');
  const tenant=await prisma.tenant.create({data:{name:'Fund Nesta Review Demo',slug:randomUUID()}});
- const user=await prisma.user.create({data:{tenantId:tenant.id,name:'Synthetic reviewer',mobile:'+16505550174'}});
+ // Logins are identities with a membership per organization; the scope carries the membership id.
+ const identity=await prisma.user.create({data:{name:'Synthetic reviewer',mobile:'+16505550174'}});
+ const user={...await prisma.tenantUser.create({data:{tenantId:tenant.id,userId:identity.id}}),mobile:identity.mobile};
  const project=await prisma.project.create({data:{tenantId:tenant.id,name:PROJECT_NAME,projectType:'billing',totalShares:1}});
  const account=await prisma.account.create({data:{tenantId:tenant.id,projectId:project.id,name:'Demo Cash',type:'cash',isDefault:true}});
  const a={tenantId:tenant.id,projectId:project.id,userId:user.id,roles:['admin']};
@@ -30,6 +32,15 @@ test('billing reference fixture and complaint lifecycle reconcile in PostgreSQL'
    assert.equal(await prisma.billingInvoice.count(),15);assert.equal(await prisma.billingAssignment.count(),10);assert.equal(await prisma.billingComplaint.count(),5);assert.equal(await prisma.billingAdjustment.count(),2);
    assert.equal(await prisma.billingMessage.count(),0);assert.equal((await prisma.account.findUnique({where:{id:account.id}})).balance,19000);
    assert.equal(await prisma.billingInvoice.count({where:{assignmentId:null}}),0);
+  });
+  await t.test('the overview carries six months of billed and collected, payment channels and money in and out',async()=>{
+   const latest=await prisma.billingInvoice.findFirst({orderBy:{invoiceDate:'desc'}}),month=latest.invoiceDate.toISOString().slice(0,7);
+   const home=await call(`/v1/billing/home?month=${month}`);
+   assert.equal(home.trend.length,6);assert.equal(home.trend.at(-1).month,month);assert.ok(home.trend.every((r,i)=>i===0||r.month>home.trend[i-1].month));
+   assert.equal(home.trend.at(-1).billed,home.month_billed);assert.equal(home.trend.at(-1).collected,home.month_collected);
+   assert.equal(Object.values(home.by_method).reduce((n,v)=>n+v,0),home.month_collected);
+   assert.equal(home.subscription_status.active,home.active_subscriptions);assert.equal(home.cash_balance,19000);
+   assert.equal(typeof home.month_expenses,'number');assert.equal(typeof home.month_other_income,'number');
   });
   await t.test('reruns and month generation never duplicate sample invoices or cash entries',async()=>{
    const before=await prisma.accountTransaction.count();await seedBillingDemo({call,projectId:project.id,apply:true});assert.equal(await prisma.billingInvoice.count(),15);assert.equal(await prisma.accountTransaction.count(),before);

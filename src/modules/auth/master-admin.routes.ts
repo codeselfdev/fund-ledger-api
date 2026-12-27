@@ -16,6 +16,7 @@ import { listInvoices, reviewInvoicePayment } from '../subscription/billing.serv
 import { sendBillingReceipt } from '../subscription/billing-proof.service.js';
 import { broadcastDraftSchema, broadcastSendSchema, createPlatformBroadcasts } from '../internal/platform-broadcasts.service.js';
 import { listOtpLocks, unlockOtpContact } from './otp-attempts.service.js';
+import { listOrganizationPlans, organizationPlan, planChangeSchema, setOrganizationPlan } from '../internal/organization-plans.service.js';
 
 const router = Router();
 router.use((_req, res, next) => { res.set({ 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, nofollow', 'Referrer-Policy': 'no-referrer' }); next(); });
@@ -63,6 +64,14 @@ router.post('/notifications/preview', asyncHandler(async (req, res) => ok(res, a
 router.post('/notifications', rateLimit({ windowMs: 60_000, limit: 5 }), asyncHandler(async (req, res) => ok(res, await res.locals.broadcasts.send(internalActor(req), broadcastSendSchema.parse(req.body)))));
 router.get('/notifications', asyncHandler(async (req, res) => ok(res, await res.locals.broadcasts.history(page.parse(req.query).offset))));
 router.post('/notifications/:id/retry', asyncHandler(async (req, res) => ok(res, await res.locals.broadcasts.retry(internalActor(req), String(req.params.id)))));
+// Organization plans: find an organization and set its package, state and access date directly.
+router.get('/organizations', asyncHandler(async (req, res) => {
+  const q = page.extend({ search: z.string().trim().max(120).optional() }).parse(req.query);
+  return ok(res, await listOrganizationPlans(q.offset, q.search));
+}));
+router.get('/organizations/:tenantId/plan', asyncHandler(async (req, res) => ok(res, await organizationPlan(String(req.params.tenantId)))));
+router.put('/organizations/:tenantId/plan', rateLimit({ windowMs: 60_000, limit: 20 }), asyncHandler(async (req, res) =>
+  ok(res, await setOrganizationPlan(String(req.params.tenantId), planChangeSchema.parse(req.body), internalActor(req)))));
 // Logins locked by wrong one-time codes. Support unlocks one after confirming who is asking.
 router.get('/login-locks', asyncHandler(async (req, res) => {
   const q = z.object({ search: z.string().trim().max(254).optional(), offset: z.coerce.number().int().min(0).max(100000).default(0) }).parse(req.query);
