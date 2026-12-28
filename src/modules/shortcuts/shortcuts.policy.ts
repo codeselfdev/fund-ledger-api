@@ -11,7 +11,7 @@ export function availableCatalog(projectType: string, roles: readonly string[]) 
         project_roles?: Record<string, string[]>;
     }) => t.project_types.includes(projectType) && (t.project_roles?.[projectType] ?? t.roles).some(role => roles.includes(role));
     const tools = catalog.tools.filter(allowed);
-    const order = projectType === 'payroll_pf' ? (roles.every(r => r === 'member' || r === 'employee') ? ['payroll_apply_leave', 'payroll_add_bill'] : ['payroll_add_bill', 'add_income', 'add_expense', 'add_notice']) : projectType === 'accounting' ? ['add_customer', 'add_sale', 'add_income', 'add_expense', 'add_notice'] : projectType === 'billing' ? ['add_customer', 'add_invoice', 'add_collection', 'add_expense', 'add_income', 'add_notice'] : ['add_member', 'add_income', 'add_expense', 'add_notice'];
+    const order = projectType === 'payroll_pf' ? (roles.every(r => r === 'member' || r === 'employee') ? ['payroll_apply_leave', 'payroll_add_bill'] : ['payroll_add_bill', 'add_income', 'add_expense', 'add_notice']) : projectType === 'accounting' ? ['add_customer', 'add_sale', 'add_income', 'add_expense', 'add_notice'] : projectType === 'billing' ? ['add_customer', 'add_invoice', 'add_collection', 'add_expense', 'add_income', 'add_notice'] : projectType === 'land_development' ? ['add_member', 'add_shareholder', 'add_income', 'add_expense', 'add_notice'] : ['add_member', 'add_income', 'add_expense', 'add_notice'];
     const quick_add = order.flatMap(key => catalog.quick_add.filter(t => t.key === key && allowed(t))).slice(0, 4);
     return { tools, quick_add, groups: catalog.groups.filter(g => tools.some(t => t.group === g.key)) };
 }

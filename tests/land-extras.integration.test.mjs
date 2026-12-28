@@ -71,6 +71,18 @@ test('investor exit, the unit lottery, handover and the generated letters work o
       const blocked = await call('/transfers', { method: 'POST', body: { ...completeBody, seller_member_id: owing.member_id, buyer: { kind: 'existing', member_id: buyer.id }, fee_amount: 0, request_key: '7a0b9f1e-3c55-4d1e-9d2a-0d5f1f0e6a12' } });
       assert.equal(blocked.status, 400); assert.match(JSON.stringify(blocked.body), /still owes/);
 
+      // Handing over the whole stake ends the seller's investor role and sign-in; the investment moves, their history stays.
+      const whole = await call('/transfers', { method: 'POST', body: { seller_member_id: buyer.id, shares: 1, invested_amount: moved, buyer: { kind: 'existing', member_id: clear.member_id },
+        fee_amount: 0, transferred_on: '2026-12-21', request_key: '7a0b9f1e-3c55-4d1e-9d2a-0d5f1f0e6a13' } });
+      assert.equal(whole.status, 201, JSON.stringify(whole.body));
+      const gone = await prisma.member.findUnique({ where: { id: buyer.id } });
+      assert.equal(gone.status, 'inactive');
+      assert.equal((await prisma.projectMembership.findFirst({ where: { projectId: land.id, memberId: buyer.id, role: 'member' } })).isActive, false, 'the former investor can no longer sign in as one');
+      const back = data(await call('/overview'));
+      assert.equal(back.members.find((m) => m.member_id === clear.member_id).contributed, clear.contributed, 'the investment came back with the stake');
+      assert.equal(back.members.some((m) => m.member_id === buyer.id), false);
+      assert.equal(data(await call('/transfers')).filter((t) => t.seller.id === buyer.id || t.buyer?.id === buyer.id).length, 2, 'both transfers stay on record');
+
       // Units: add a run of units, draw, undo, draw again and hand one over.
       const categories = data(await call('/share-categories'));
       const sales = data(await call('/sales')).filter((s) => s.status === 'active' && s.category);

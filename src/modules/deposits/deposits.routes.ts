@@ -183,7 +183,7 @@ async function emailDepositDecision(input: {
   }
 }
 
-async function finalizeDepositConfirmation(input: {
+export async function finalizeDepositConfirmation(input: {
   auth: { tenantId: string; projectId: string; userId: string };
   depositId: string;
   allocationVersion?: string;

@@ -85,6 +85,23 @@
       ]
     },
     {
+      "key": "land_add_shareholder",
+      "group": "people",
+      "label": "Add shareholder",
+      "description": "Sell shares to a new or existing buyer",
+      "icon": "M8 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M2 21c0-4 2-6 6-6s6 2 6 6 M15 7h6v6h-6z M17 10h2",
+      "keywords": "shareholder buyer sell shares sale new owner flat plot",
+      "roles": [
+        "owner",
+        "admin",
+        "approver",
+        "accountant"
+      ],
+      "project_types": [
+        "land_development"
+      ]
+    },
+    {
       "key": "land_documents",
       "group": "setup",
       "label": "Project documents",
@@ -1494,6 +1511,21 @@
         "fund_shares",
         "land_development",
         "construction"
+      ]
+    },
+    {
+      "key": "add_shareholder",
+      "label": "Shareholder",
+      "icon": "M8 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M2 21c0-4 2-6 6-6s6 2 6 6 M15 7h6v6h-6z M17 10h2",
+      "group": "people",
+      "roles": [
+        "owner",
+        "admin",
+        "approver",
+        "accountant"
+      ],
+      "project_types": [
+        "land_development"
       ]
     },
     {

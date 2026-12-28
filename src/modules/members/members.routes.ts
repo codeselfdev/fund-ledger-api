@@ -34,6 +34,8 @@ import {
 } from "./member-settlement.service.js";
 
 import { fundImportRouter } from "./fund-import.routes.js";
+import { finalizeDepositConfirmation } from "../deposits/deposits.routes.js";
+import { dhakaToday, isCalendarDate } from "../expenses/expense-input.js";
 const router = Router();
 router.use("/import-fund", fundImportRouter);
 router.get("/mine/records", requireProject, requireRoles("member"), asyncHandler(async (req, res) => {
@@ -45,6 +47,15 @@ const importUpload = multer({
   limits: { fileSize: 2 * 1024 * 1024 }
 });
 const PREVIOUS_INSTALLMENT_SCHEDULE_NAME = "Previous installment";
+/**
+ * Money members put in before the project used Fund Nesta goes into one call of its own, so it counts as paid
+ * investment (for stakes, statements and profit shares) without touching any account balance.
+ */
+export enum OpeningContribution {
+  LandCall = "Initial opening investment",
+  FundCall = "Opening payments",
+  Reference = "Paid before joining Fund Nesta",
+}
 
 /** A member ID such as 12 or 3(ii): the code the organization already uses for this shareholder. */
 const memberMidSchema = z.preprocess((value) => typeof value === "string" && !value.trim() ? null : value, z.string().trim().min(1).max(100).nullable().optional());
@@ -57,7 +68,10 @@ const memberBodySchema = z.object({
   address: z.string().optional(),
   email: z.string().email().optional(),
   previous_due_amount: z.number().int().min(0).optional(),
-  guardians: memberGuardiansSchema.optional()
+  guardians: memberGuardiansSchema.optional(),
+  /** What the member has already put in. Recorded as paid in the opening call; balances do not change. */
+  invested_amount: z.number().int().min(0).max(2_000_000_000).optional(),
+  invested_on: z.string().refine(isCalendarDate, "Use a valid YYYY-MM-DD date").refine(value => value <= dhakaToday(), "The date cannot be in the future").optional(),
 });
 
 const memberUpdateSchema = z.object({
@@ -268,6 +282,40 @@ async function ensurePreviousInstallmentSchedule(tx: Prisma.TransactionClient, i
       createdById: input.createdById
     }
   });
+}
+
+/** The project's opening call, created the first time a member's earlier money is recorded. */
+async function ensureOpeningContributionSchedule(tx: Prisma.TransactionClient, input: { tenantId: string; projectId: string; createdById: string; name: string; dueDate: Date }) {
+  const existing = await tx.schedule.findFirst({
+    where: { tenantId: input.tenantId, projectId: input.projectId, purpose: "contribution", recurringScheduleId: null, name: input.name },
+    orderBy: { createdAt: "asc" }
+  });
+  if (existing) return existing;
+  return tx.schedule.create({ data: { tenantId: input.tenantId, projectId: input.projectId, name: input.name, totalAmount: 0,
+    dueDate: input.dueDate, status: "active", purpose: "contribution", createdById: input.createdById } });
+}
+
+/**
+ * Records what a new member already put in as a confirmed, paid due in the opening call. It is history from before
+ * the opening balance: it settles the due and issues a receipt on its own date, and moves no account balance.
+ */
+async function recordOpeningContribution(tx: Prisma.TransactionClient, input: {
+  auth: { tenantId: string; projectId: string; userId: string }; memberId: string; amount: number; on: string; land: boolean;
+}) {
+  const scope = { tenantId: input.auth.tenantId, projectId: input.auth.projectId };
+  // A receipt names an account even when no money moves; the project's main account is used.
+  const account = await tx.account.findFirst({ where: scope, orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }] });
+  if (!account) throw badRequest("Add the project's bank or cash account first, then record what this member has already put in.");
+  const at = new Date(`${input.on}T06:00:00Z`);
+  const schedule = await ensureOpeningContributionSchedule(tx, { ...scope, createdById: input.auth.userId, name: input.land ? OpeningContribution.LandCall : OpeningContribution.FundCall, dueDate: at });
+  const due = await tx.due.create({ data: { ...scope, scheduleId: schedule.id, memberId: input.memberId, amount: input.amount, dueDate: at, status: "due" } });
+  await tx.schedule.update({ where: { id: schedule.id }, data: { totalAmount: { increment: input.amount } } });
+  const deposit = await tx.deposit.create({ data: { ...scope, scheduleId: schedule.id, memberId: input.memberId, accountId: account.id, amount: input.amount,
+    method: account.type === "cash" ? "cash" : "bank", reference: OpeningContribution.Reference, allocate: "principal_first", status: "pending_approver", approvalRoute: "admin",
+    submittedById: input.auth.userId, createdAt: at } });
+  await tx.depositAllocation.create({ data: { ...scope, depositId: deposit.id, dueId: due.id, scheduleId: schedule.id } });
+  const finalized = await finalizeDepositConfirmation({ auth: input.auth, depositId: deposit.id, before: deposit, beforeOpeningBalance: true }, tx);
+  return { schedule_id: schedule.id, schedule_name: schedule.name, amount: input.amount, receipt_no: finalized.receiptNo, deposit_id: deposit.id };
 }
 
 router.get("/", requireProject, requireRoles("owner", "staff", "member"), validateQuery(memberQuerySchema), asyncHandler(async (req, res) => {
@@ -807,6 +855,9 @@ router.post("/", requireProject, requireRoles("owner", "accountant", "admin"), v
   const auth = requireProjectContext(req);
   const body = memberBodySchema.parse(req.body);
   const mobile = body.mobile ?? null;
+  const invested = body.invested_amount ?? 0;
+  // Like any payment from before the opening balance, only an owner or admin records it.
+  if (invested > 0 && !auth.roles.some(role => role === "owner" || role === "admin")) throw forbidden("Only an owner or admin can record what a member has already put in.");
   await assertPersonCapacity(auth.tenantId, { mobile: mobile ?? undefined, email: body.email });
   await assertMidFree(auth, body.mid);
   const project = await assertShareCap({ tenantId: auth.tenantId, projectId: auth.projectId, shares: body.shares });
@@ -893,10 +944,16 @@ router.post("/", requireProject, requireRoles("owner", "accountant", "admin"), v
       previousDueScheduleId = schedule.id;
     }
 
-    const otp = member.mobile ? await issueOtp(member.mobile, member.email) : { emailed: false };
+    const openingContribution = invested > 0 ? await recordOpeningContribution(tx, { auth, memberId: member.id, amount: invested, on: body.invested_on ?? dhakaToday(),
+      land: project.projectType === "land_development" }) : null;
 
-    return { user, member, previousDueAmount, previousDueScheduleId, otp };
-  });
+    return { user, member, previousDueAmount, previousDueScheduleId, openingContribution };
+  }, { timeout: invested > 0 ? 20000 : 5000 });
+  // The sign-in code uses its own connection, so it is issued once the member is saved, never inside the transaction.
+  const otp = result.member.mobile ? await issueOtp(result.member.mobile, result.member.email).catch((error: unknown) => {
+    console.error("[members] sign-in code not issued for a new member", error);
+    return { emailed: false };
+  }) : { emailed: false };
 
   await writeAudit({
     tenantId: auth.tenantId,
@@ -935,7 +992,7 @@ router.post("/", requireProject, requireRoles("owner", "accountant", "admin"), v
         memberId: result.member.id,
         invitationLink: memberLink,
         appDownloadLink,
-        otpEmailed: result.otp.emailed
+        otpEmailed: otp.emailed
       });
     } catch (error) {
       console.error("[mailer] failed to send member invitation email", error);
@@ -946,9 +1003,10 @@ router.post("/", requireProject, requireRoles("owner", "accountant", "admin"), v
     ...result.member,
     previous_due_amount: result.previousDueAmount,
     previous_due_schedule_id: result.previousDueScheduleId,
+    opening_contribution: result.openingContribution,
     otp: {
       sent: !!login,
-      emailed: result.otp.emailed
+      emailed: otp.emailed
     },
     memberLink,
     member_link: memberLink,

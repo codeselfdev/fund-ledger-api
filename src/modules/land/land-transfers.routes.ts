@@ -121,8 +121,10 @@ async function completeTransfer(req: Request, body: CompleteBody, requestId?: st
       buyerId = member.id; buyerName = member.name;
       newBuyer = { userId: user.id, memberId: member.id, name: member.name, mobile, email: body.buyer.email ?? null };
     }
-    // A seller with no stake left stops being an investor; their past payouts stay on record.
+    // A seller with no stake left stops being an investor; their past payments, receipts and payouts stay on record.
     await tx.member.update({ where: { id: seller.id }, data: sellsAll ? { status: "inactive" } : { shares: seller.shares - body.shares } });
+    // Their investor sign-in ends too, as when a fund member transfers out. Any team role they hold is separate and stays.
+    if (sellsAll) await tx.projectMembership.updateMany({ where: { ...scope, memberId: seller.id, role: "member" }, data: { isActive: false } });
 
     let feeTransactionId: string | null = null;
     if (body.fee_amount > 0) {
