@@ -1,5 +1,6 @@
 import { getMessaging } from "firebase-admin/messaging";
 import { getFirebaseAdminApp, getFirebaseAdminInitError } from "../firebase/admin.js";
+import { isApnsDeviceToken, sendApnsMessages } from "./apns.service.js";
 
 type PushMessageInput = {
   tokens: string[];
@@ -27,7 +28,35 @@ function chunks<T>(items: T[], size: number) {
   return result;
 }
 
+/** Android (FCM) tokens go through Firebase; raw iOS APNs tokens go straight to Apple. */
 export async function sendPushMessage(input: PushMessageInput): Promise<PushMessageResult> {
+  const tokens = input.tokens.filter((token) => token.trim().length > 0);
+  const apnsTokens = tokens.filter(isApnsDeviceToken);
+  const fcmTokens = tokens.filter((token) => !isApnsDeviceToken(token));
+  if (apnsTokens.length === 0) return sendFcmMessage({ ...input, tokens: fcmTokens });
+
+  const [fcm, apns] = await Promise.all([
+    sendFcmMessage({ ...input, tokens: fcmTokens }),
+    sendApnsMessages(apnsTokens, {
+      title: input.title,
+      body: input.body,
+      data: input.data,
+      sound: input.sound,
+      imageUrl: input.imageUrl,
+      highPriority: input.highPriority
+    })
+  ]);
+  const reasons = [fcm.reason, apns.reason].filter((reason): reason is string => Boolean(reason) && reason !== "no_recipient_tokens");
+  return {
+    sent_count: fcm.sent_count + apns.sent_count,
+    failed_count: fcm.failed_count + apns.failed_count,
+    invalid_tokens: [...new Set([...fcm.invalid_tokens, ...apns.invalid_tokens])],
+    skipped: fcm.skipped && apns.skipped,
+    ...(reasons.length ? { reason: reasons.join(",") } : {})
+  };
+}
+
+async function sendFcmMessage(input: PushMessageInput): Promise<PushMessageResult> {
   const uniqueTokens = [...new Set(input.tokens.filter((token) => token.trim().length > 0))];
   if (uniqueTokens.length === 0) {
     return {
